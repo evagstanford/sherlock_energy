@@ -1,0 +1,21 @@
+[project]
+name = "sherlock-energy"
+version = "0.1.0"
+description = "Job efficiency and energy assistant for Stanford's Sherlock cluster"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+mcp = ["mcp>=2"]
+test = ["pytest"]
+
+[project.scripts]
+sh_energy = "sherlock_energy.cli:main"
+sherlock-energy-mcp = "sherlock_energy.mcp_server:main"
+
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["sherlock_energy"]

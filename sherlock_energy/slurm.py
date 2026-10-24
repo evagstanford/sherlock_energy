@@ -1,0 +1,242 @@
+"""Read job and partition data from Slurm (or from sample data in fake mode).
+
+Only READ commands are used (sacct, sinfo). Nothing here submits,
+cancels or changes jobs.
+"""
+
+from __future__ import annotations
+
+import getpass
+import os
+import re
+import subprocess
+from dataclasses import dataclass, field
+
+from . import sample_data
+
+SACCT_FIELDS = [
+    "JobID", "JobName", "User", "Partition", "State", "ExitCode",
+    "Submit", "Start", "End", "Elapsed", "Timelimit",
+    "NNodes", "NCPUS", "ReqMem", "MaxRSS", "TotalCPU",
+    "AllocTRES", "ConsumedEnergyRaw", "TRESUsageInAve",
+]
+
+JOB_ID_RE = re.compile(r"^\d+(_\d+)?$")  # plain job or array task, e.g. 4417 or 4417_3
+
+
+def fake_mode() -> bool:
+    return os.environ.get("SHERLOCK_ENERGY_FAKE") == "1"
+
+
+def current_user() -> str:
+    """Who is asking.
+
+    CLI on Sherlock: the logged-in Unix user.
+    Remote MCP server / web tool: TODO, take the SUNet ID from the verified
+    Stanford SSO token instead. Never trust a username the AI or user types.
+    """
+    return os.environ.get("SHERLOCK_ENERGY_USER") or getpass.getuser()
+
+
+# ----------------------------------------------------------------- parsing
+
+def parse_duration_min(text: str | None) -> float | None:
+    """Slurm time strings -> minutes. Covers sacct output and sbatch --time:
+    '1-02:03:04', '2-12' (days-hours), '1-06:30', '05:52:10', '12:34.567' (MM:SS), '30' (minutes).
+    """
+    if not text or text in ("UNLIMITED", "Partition_Limit", "INVALID"):
+        return None
+    text = text.strip()
+    days = 0
+    if "-" in text:
+        d, text = text.split("-", 1)
+        days = int(d)
+        parts = [float(p) for p in text.split(":")] + [0, 0]
+        h, m, s = parts[:3]                      # D-H, D-H:M, D-H:M:S
+    else:
+        parts = [float(p) for p in text.split(":")]
+        if len(parts) == 3:
+            h, m, s = parts                      # H:M:S
+        elif len(parts) == 2:
+            h, (m, s) = 0, parts                 # M:S
+        else:
+            h, m, s = 0, parts[0], 0             # M
+    return days * 1440 + h * 60 + m + s / 60
+
+
+_MEM_UNITS = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}
+
+
+def parse_mem_mb(text: str | None, ncpus: int = 1, nnodes: int = 1) -> float | None:
+    """'128G', '15728640K', '4000Mc' (per CPU), '4000Mn' (per node) -> total MB."""
+    if not text:
+        return None
+    m = re.fullmatch(r"([\d.]+)([KMGT]?)([cn]?)", text.strip())
+    if not m:
+        return None
+    value = float(m.group(1)) * _MEM_UNITS.get(m.group(2) or "M", 1)
+    if m.group(3) == "c":
+        value *= ncpus
+    elif m.group(3) == "n":
+        value *= nnodes
+    return value
+
+
+def parse_tres(text: str | None) -> dict[str, str]:
+    """'cpu=8,gres/gpu:a100=4,mem=128G' -> {'cpu': '8', 'gres/gpu:a100': '4', ...}"""
+    out: dict[str, str] = {}
+    for item in (text or "").split(","):
+        if "=" in item:
+            k, v = item.split("=", 1)
+            out[k] = v
+    return out
+
+
+# ----------------------------------------------------------------- job model
+
+@dataclass
+class Job:
+    job_id: str
+    name: str
+    user: str
+    partition: str
+    state: str
+    exit_code: str
+    submit: str
+    start: str
+    end: str
+    elapsed_min: float | None
+    timelimit_min: float | None
+    nnodes: int
+    ncpus: int
+    req_mem_mb: float | None
+    max_rss_mb: float | None
+    total_cpu_min: float | None
+    ngpus: int
+    gpu_model: str | None
+    gpu_util_pct: float | None        # None = Sherlock doesn't record it (ask SRCC)
+    measured_energy_j: float | None   # None/0 = energy accounting not enabled
+    steps: list[str] = field(default_factory=list)
+
+    # Derived numbers -------------------------------------------------
+    @property
+    def cpu_efficiency(self) -> float | None:
+        if not (self.total_cpu_min and self.elapsed_min and self.ncpus):
+            return None
+        return min(1.0, self.total_cpu_min / (self.elapsed_min * self.ncpus))
+
+    @property
+    def mem_efficiency(self) -> float | None:
+        if not (self.max_rss_mb and self.req_mem_mb):
+            return None
+        return min(1.0, self.max_rss_mb / self.req_mem_mb)
+
+    @property
+    def time_efficiency(self) -> float | None:
+        if not (self.elapsed_min and self.timelimit_min):
+            return None
+        return min(1.0, self.elapsed_min / self.timelimit_min)
+
+
+def _rows(text: str) -> list[dict[str, str]]:
+    rows = []
+    for line in text.strip().splitlines():
+        values = line.split("|")
+        if len(values) >= len(SACCT_FIELDS):
+            rows.append(dict(zip(SACCT_FIELDS, values)))
+    return rows
+
+
+def _build_jobs(rows: list[dict[str, str]]) -> list[Job]:
+    """Combine each job's main line with its step lines (.batch, .extern, .0 ...)."""
+    groups: dict[str, list[dict[str, str]]] = {}
+    for r in rows:
+        groups.setdefault(r["JobID"].split(".")[0], []).append(r)
+
+    jobs = []
+    for job_id, group in groups.items():
+        main = next((r for r in group if r["JobID"] == job_id), None)
+        if main is None:
+            continue
+        steps = [r for r in group if r is not main]
+        ncpus = int(main["NCPUS"] or 0)
+        nnodes = int(main["NNodes"] or 1)
+        tres = parse_tres(main["AllocTRES"])
+
+        gpu_model = None
+        for k in tres:
+            if k.startswith("gres/gpu:"):
+                gpu_model = k.split(":", 1)[1]
+        ngpus = int(tres.get("gres/gpu", 0) or 0)
+
+        # Peak memory: the largest MaxRSS over all steps (MaxRSS is per task;
+        # for multi-node jobs this underestimates total use. Good enough to start.)
+        rss = [parse_mem_mb(s["MaxRSS"]) for s in steps]
+        rss = [x for x in rss if x]
+        max_rss = max(rss) if rss else None
+
+        gpu_util = None
+        for s in steps:
+            u = parse_tres(s["TRESUsageInAve"]).get("gres/gpuutil")
+            if u:
+                gpu_util = max(gpu_util or 0, float(u))
+
+        energy = float(main["ConsumedEnergyRaw"]) if main["ConsumedEnergyRaw"] not in ("", "0") else None
+
+        jobs.append(Job(
+            job_id=job_id, name=main["JobName"], user=main["User"], partition=main["Partition"],
+            state=main["State"].split()[0],  # "CANCELLED by 123" -> "CANCELLED"
+            exit_code=main["ExitCode"], submit=main["Submit"], start=main["Start"], end=main["End"],
+            elapsed_min=parse_duration_min(main["Elapsed"]),
+            timelimit_min=parse_duration_min(main["Timelimit"]),
+            nnodes=nnodes, ncpus=ncpus,
+            req_mem_mb=parse_mem_mb(main["ReqMem"], ncpus, nnodes),
+            max_rss_mb=max_rss,
+            total_cpu_min=parse_duration_min(main["TotalCPU"]),
+            ngpus=ngpus, gpu_model=gpu_model, gpu_util_pct=gpu_util,
+            measured_energy_j=energy,
+            steps=[s["JobID"] for s in steps],
+        ))
+    return jobs
+
+
+def _run_sacct(args: list[str]) -> str:
+    if fake_mode():
+        return sample_data.SACCT_LINES
+    cmd = ["sacct", "--parsable2", "--noheader", "--format=" + ",".join(SACCT_FIELDS), *args]
+    return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60).stdout
+
+
+# ----------------------------------------------------------------- public API
+
+def fetch_job(job_id: str) -> Job | None:
+    if not JOB_ID_RE.match(str(job_id)):
+        raise ValueError(f"Not a valid Slurm job ID: {job_id!r}")
+    jobs = _build_jobs(_rows(_run_sacct(["-j", str(job_id)])))
+    return next((j for j in jobs if j.job_id == str(job_id)), None)
+
+
+def fetch_user_jobs(user: str, days: int = 7) -> list[Job]:
+    days = max(1, min(int(days), 90))
+    jobs = _build_jobs(_rows(_run_sacct(["-u", user, "-S", f"now-{days}days"])))
+    return [j for j in jobs if j.user == user]   # fake mode returns everyone; filter here too
+
+
+def fetch_partitions() -> dict[str, dict]:
+    """Partition limits. Live mode parses `sinfo`; check the output on Sherlock."""
+    if fake_mode():
+        return sample_data.PARTITIONS
+    out = subprocess.run(
+        ["sinfo", "--noheader", "--format=%R|%l|%m|%c|%G"],
+        capture_output=True, text=True, check=True, timeout=30).stdout
+    parts: dict[str, dict] = {}
+    for line in out.strip().splitlines():
+        name, tlimit, mem, cpus, gres = line.split("|")
+        p = parts.setdefault(name, {"max_time_min": parse_duration_min(tlimit),
+                                    "max_mem_mb_per_node": 0, "max_cpus_per_node": 0, "gpus": False})
+        p["max_mem_mb_per_node"] = max(p["max_mem_mb_per_node"], int(re.sub(r"\D", "", mem) or 0))
+        p["max_cpus_per_node"] = max(p["max_cpus_per_node"], int(re.sub(r"\D", "", cpus) or 0))
+        p["gpus"] = p["gpus"] or "gpu" in gres
+    if "owners" in parts:
+        parts["owners"]["preemptible"] = True
+    return parts

@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: sherlock-energy
+Version: 0.1.0
+Summary: Job efficiency and energy assistant for Stanford's Sherlock cluster
+Requires-Python: >=3.10
+Provides-Extra: mcp
+Requires-Dist: mcp>=2; extra == "mcp"
+Provides-Extra: test
+Requires-Dist: pytest; extra == "test"

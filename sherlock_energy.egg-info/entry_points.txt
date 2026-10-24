@@ -1,0 +1,3 @@
+[console_scripts]
+sh_energy = sherlock_energy.cli:main
+sherlock-energy-mcp = sherlock_energy.mcp_server:main

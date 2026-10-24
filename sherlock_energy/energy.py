@@ -1,0 +1,73 @@
+"""Energy estimates.
+
+!! PLACEHOLDER MODEL !!  Replace the numbers in POWER (and, if needed, the
+formula in estimate_kwh) with the previous intern's method and measured
+Sherlock values. Everything else in the package calls only estimate_kwh(),
+so swapping the model here updates every channel at once.
+
+How it works: energy is attributed to what the job ALLOCATED, because
+allocated-but-idle hardware still draws power and can't run anyone else's
+work. Busy hardware draws full power; idle allocated hardware draws an
+"idle fraction" of it.
+
+Prefer measured energy (Slurm's ConsumedEnergy) when Sherlock records it;
+see tools.job_energy_kwh().
+"""
+
+from __future__ import annotations
+
+POWER = {
+    # Per CPU core at full load, watts. Placeholder; depends on CPU model.
+    "cpu_watts_per_core": 10.0,
+    # Memory, watts per GB allocated. 0.3725 is the Green Algorithms default.
+    "mem_watts_per_gb": 0.3725,
+    # GPU board power at full load (manufacturer TDP), watts. Add Sherlock's
+    # actual models; keys must match the gres name in AllocTRES (e.g. gres/gpu:a100).
+    "gpu_watts": {
+        "h100": 700, "a100": 400, "l40s": 350, "a40": 300, "v100": 300,
+        "rtx_3090": 350, "rtx_2080ti": 250, "default": 350,
+    },
+    # Share of full power drawn while allocated but idle. Placeholders.
+    "cpu_idle_fraction": 0.3,
+    "gpu_idle_fraction": 0.2,
+    # Data-center overhead (cooling etc.). 1.0 = ignore. Ask SRCC for Sherlock's PUE.
+    "pue": 1.0,
+    # kg CO2 per kWh. Placeholder for the California grid; could vary by hour.
+    "carbon_kg_per_kwh": 0.2,
+}
+
+
+def _power_at(util: float, full_watts: float, idle_fraction: float) -> float:
+    util = max(0.0, min(1.0, util))
+    return full_watts * (idle_fraction + (1 - idle_fraction) * util)
+
+
+def estimate_kwh(
+    hours: float,
+    ncpus: int,
+    mem_gb: float,
+    ngpus: int = 0,
+    gpu_model: str | None = None,
+    cpu_util: float = 1.0,
+    gpu_util: float = 1.0,
+) -> dict:
+    """Estimated energy for an allocation. Returns kWh broken down by part."""
+    p = POWER
+    gpu_w = p["gpu_watts"].get((gpu_model or "").lower(), p["gpu_watts"]["default"])
+
+    cpu_w = ncpus * _power_at(cpu_util, p["cpu_watts_per_core"], p["cpu_idle_fraction"])
+    gpu_total_w = ngpus * _power_at(gpu_util, gpu_w, p["gpu_idle_fraction"])
+    mem_w = mem_gb * p["mem_watts_per_gb"]
+
+    def kwh(watts: float) -> float:
+        return round(watts * hours * p["pue"] / 1000, 3)
+
+    total = kwh(cpu_w + gpu_total_w + mem_w)
+    return {
+        "total_kwh": total,
+        "cpu_kwh": kwh(cpu_w),
+        "gpu_kwh": kwh(gpu_total_w),
+        "memory_kwh": kwh(mem_w),
+        "co2_kg": round(total * p["carbon_kg_per_kwh"], 3),
+        "method": "estimate (placeholder model; replace with the Sherlock energy model)",
+    }
