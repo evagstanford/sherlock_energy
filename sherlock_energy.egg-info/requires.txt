@@ -1,6 +1,0 @@
-
-[mcp]
-mcp>=2
-
-[test]
-pytest
