@@ -1,0 +1,7 @@
+*.egg-info/
+__pycache__/
+.pytest_cache/
+
+# Real Slurm exports contain other people's data. Keep them out of git.
+*.csv
+*_stats.json

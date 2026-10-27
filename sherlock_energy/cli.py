@@ -10,6 +10,37 @@
 The advice here is rule-based (no AI call), so it's fast, free and predictable.
 An optional AI-written explanation could be added later by sending the --json
 output to a Stanford-hosted model from the server side.
+
+THIS IS FOR IF WE DO A CLI - non AI, work with Sherlock implementation. 
+
+There are three situations where it makes sense:
+
+1. You're a Sherlock user at a terminal (the main case). 
+You've SSH'd into Sherlock, or you're in a shell on a compute node, 
+and the package is installed there. Then you can run the commands above ^
+
+2. 2. A Slurm epilog, with no person involved. 
+sh_energy summary <jobid> is designed to run automatically when a 
+job ends and append the efficiency message to the job's output. 
+It prints nothing if the job was efficient. 
+That would be set up by Sherlock admins or in a job script, not typed by hand.
+
+3. Development or a demo on your laptop. 
+Turn on fake mode and everything runs on the sample data:
+pip install -e .        # creates the sh_energy command
+SHERLOCK_ENERGY_FAKE=1 SHERLOCK_ENERGY_USER=jdoe sh_energy 4417
+Without installing, python3 -m sherlock_energy.cli 4417 
+works the same way. On your Mac without fake mode it fails, 
+because sacct doesn't exist there.
+
+When you wouldn't use it: if someone is asking an AI assistant, 
+they go through the MCP server (mcp_server.py) or the web tool instead.
+ All of these share the same functions in tools.py; cli.py only formats 
+ their results for a terminal. 
+Add --json to any command if a script needs to read the output.
+
+Outside fake mode, the tool gets your username from the operating system, 
+so environment variables can't change who it thinks you are.
 """
 
 from __future__ import annotations
@@ -26,10 +57,14 @@ SYMBOL = {"error": "✗", "warning": "!", "info": "·"}
 
 def _print_job(d: dict) -> None:
     r, u, e = d["requested"], d["used"], d["efficiency_pct"]
-    print(f"Job {d['job_id']} ({d['name']}) · {d['state']} · {d['runtime_hours']} h on '{d['partition']}'")
+    name = f" ({d['name']})" if d["name"] else ""
+    print(f"Job {d['job_id']}{name} · {d['state']} · {d['runtime_hours']} h on '{d['partition']}'")
     if r["memory_gb"]:
-        print(f"  Memory: {u['peak_memory_gb']} GB used / {r['memory_gb']} GB requested ({e['memory']}%)")
-    print(f"  CPUs:   {r['cpus']} requested, {e['cpu']}% busy on average")
+        used = (f"{u['peak_memory_gb']} GB used ({e['memory']}%)" if u["peak_memory_gb"] is not None
+                else "use not recorded")
+        print(f"  Memory: {r['memory_gb']} GB requested, {used}")
+    busy = f"{e['cpu']}% busy on average" if e["cpu"] is not None else "use not recorded"
+    print(f"  CPUs:   {r['cpus']} requested, {busy}")
     if r["gpus"]:
         gpu = f"{e['gpu']}% average use" if e["gpu"] is not None else "use not recorded"
         print(f"  GPUs:   {r['gpus']} × {r['gpu_model'] or 'GPU'}, {gpu}")
@@ -104,8 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.cmd == "check":
             with open(a.script) as fh:
                 text = fh.read()
-            data = tools.check_sbatch(text)
-            data["energy_estimate"] = tools.estimate_energy(text, a.hours)
+            data = tools.review_job_script(text, a.hours)
             if as_json:
                 print(json.dumps(data, indent=2))
             else:

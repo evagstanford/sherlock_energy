@@ -2,15 +2,23 @@
 
 Only READ commands are used (sacct, sinfo). Nothing here submits,
 cancels or changes jobs.
+
+
+
+two subprocess.run calls, run Slurm's own CLI tools, same you'd type in a terminal on Sherlock
 """
 
 from __future__ import annotations
 
+import csv
+import functools
 import getpass
 import os
+import pwd
 import re
 import subprocess
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 
 from . import sample_data
 
@@ -28,14 +36,25 @@ def fake_mode() -> bool:
     return os.environ.get("SHERLOCK_ENERGY_FAKE") == "1"
 
 
+def csv_path() -> str | None:
+    """Path of an exported sacct CSV to read instead of running sacct (CSV mode)."""
+    return os.environ.get("SHERLOCK_ENERGY_CSV") or None
+
+
 def current_user() -> str:
     """Who is asking.
 
-    CLI on Sherlock: the logged-in Unix user.
+    CLI on Sherlock: the Unix account this process runs as, from the OS.
+    Not from environment variables: anyone can set SHERLOCK_ENERGY_USER or
+    USER (which getpass.getuser() reads first) to pass the own-jobs check.
+    Fake mode and CSV mode may override it: fake mode only shows sample data,
+    and whoever has the CSV file can already read every row in it.
     Remote MCP server / web tool: TODO, take the SUNet ID from the verified
     Stanford SSO token instead. Never trust a username the AI or user types.
     """
-    return os.environ.get("SHERLOCK_ENERGY_USER") or getpass.getuser()
+    if fake_mode() or csv_path():
+        return os.environ.get("SHERLOCK_ENERGY_USER") or getpass.getuser()
+    return pwd.getpwuid(os.getuid()).pw_name
 
 
 # ----------------------------------------------------------------- parsing
@@ -199,7 +218,7 @@ def _build_jobs(rows: list[dict[str, str]]) -> list[Job]:
         ))
     return jobs
 
-
+# just runs it in the terminal for you
 def _run_sacct(args: list[str]) -> str:
     if fake_mode():
         return sample_data.SACCT_LINES
@@ -207,24 +226,107 @@ def _run_sacct(args: list[str]) -> str:
     return subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60).stdout
 
 
+# ----------------------------------------------------------------- CSV mode
+#
+# Reads a comma-separated sacct export (one row per job, header row first,
+# times like "2026-09-09 10:49:16 UTC") instead of running sacct. Turn it on
+# with SHERLOCK_ENERGY_CSV=/path/to/export.csv. The file stays where it is and
+# is never copied into the repo. Columns are matched by header name, so extra
+# or reordered columns are fine.
+#
+# The first export has no job steps (made with `sacct -X`), so MaxRSS and
+# TotalCPU are empty: memory and CPU efficiency show as "not recorded".
+# Re-export without -X to get them.
+#
+# Files of ~1 GB are scanned line by line with a cheap text filter, so a
+# lookup takes a second or two; results are cached for the process.
+
+def _csv_time(text: str) -> str:
+    """'2026-09-09 10:49:16 UTC' -> '2026-09-09T10:49:16', like sacct prints."""
+    return text.removesuffix(" UTC").replace(" ", "T")
+
+
+def _csv_to_sacct(row: dict[str, str]) -> dict[str, str]:
+    """A CSV row with the keys _build_jobs expects (missing columns -> empty)."""
+    out = {f: row.get(f, "") or "" for f in SACCT_FIELDS}
+    for f in ("Submit", "Start", "End"):
+        out[f] = _csv_time(out[f])
+    return out
+
+
+def csv_jobs(rows) -> list[Job]:
+    """Jobs from raw CSV rows (dicts keyed by header name)."""
+    return _build_jobs([_csv_to_sacct(r) for r in rows])
+
+
+def _csv_scan(path: str, keep) -> list[dict[str, str]]:
+    """Rows whose raw line passes keep(line), parsed with the file's header."""
+    with open(path, newline="") as fh:
+        header = next(csv.reader([fh.readline()]))
+        return [dict(zip(header, next(csv.reader([line])))) for line in fh if keep(line)]
+
+
+@functools.lru_cache(maxsize=32)
+def _csv_user_rows(path: str, mtime: float, user: str) -> list[dict[str, str]]:
+    prefix = user + ","                                   # User is the first column
+    return [r for r in _csv_scan(path, lambda line: line.startswith(prefix)) if r["User"] == user]
+
+
+@functools.lru_cache(maxsize=4)
+def csv_data_end(path: str, mtime: float = 0) -> datetime:
+    """Latest Submit time in the export. 'Last 7 days' counts back from here, not
+    from today, so an export from a few weeks ago still has a 'last week'."""
+    with open(path, newline="") as fh:
+        col = next(csv.reader([fh.readline()])).index("Submit")
+        latest = ""
+        for line in fh:
+            # A plain split is fast; fall back to the csv parser when an earlier
+            # column has a quoted comma (e.g. Partition "serc,owners").
+            value = line.split(",", col + 1)[col] if '"' not in line else next(csv.reader([line]))[col]
+            latest = max(latest, value)
+    return datetime.fromisoformat(_csv_time(latest))
+
+
+def _csv_fetch_job(path: str, job_id: str) -> Job | None:
+    needle = f",{job_id},"
+    rows = [r for r in _csv_scan(path, lambda line: needle in line)
+            if job_id in (r.get("JobID"), r.get("JobIDRaw"))]
+    return next(iter(csv_jobs(rows)), None)
+
+
+def _csv_fetch_user_jobs(path: str, user: str, days: int) -> list[Job]:
+    mtime = os.path.getmtime(path)
+    cutoff = (csv_data_end(path, mtime) - timedelta(days=days)).isoformat()
+    return [j for j in csv_jobs(_csv_user_rows(path, mtime, user)) if j.submit >= cutoff]
+
+
 # ----------------------------------------------------------------- public API
+# other modules call these 3 functions (tools.py)
+# only this part calls sacct/sinfo
+# FUTURE: fetch_queue_status (squeue) for pending jobs and fetch_live_usage
+# (sstat) for running ones; see "Planned tools" in mcp_server.py.
 
 def fetch_job(job_id: str) -> Job | None:
     if not JOB_ID_RE.match(str(job_id)):
         raise ValueError(f"Not a valid Slurm job ID: {job_id!r}")
+    if csv_path():
+        return _csv_fetch_job(csv_path(), str(job_id))
     jobs = _build_jobs(_rows(_run_sacct(["-j", str(job_id)])))
     return next((j for j in jobs if j.job_id == str(job_id)), None)
 
 
 def fetch_user_jobs(user: str, days: int = 7) -> list[Job]:
+    if csv_path():
+        return _csv_fetch_user_jobs(csv_path(), user, max(1, min(int(days), 365)))
     days = max(1, min(int(days), 90))
     jobs = _build_jobs(_rows(_run_sacct(["-u", user, "-S", f"now-{days}days"])))
     return [j for j in jobs if j.user == user]   # fake mode returns everyone; filter here too
 
 
 def fetch_partitions() -> dict[str, dict]:
-    """Partition limits. Live mode parses `sinfo`; check the output on Sherlock."""
-    if fake_mode():
+    """Partition limits. Live mode parses `sinfo`; check the output on Sherlock.
+    CSV mode has no sinfo, so it uses the example limits too."""
+    if fake_mode() or csv_path():
         return sample_data.PARTITIONS
     out = subprocess.run(
         ["sinfo", "--noheader", "--format=%R|%l|%m|%c|%G"],

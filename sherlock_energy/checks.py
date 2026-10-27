@@ -3,6 +3,14 @@
 This is the "error catalog" from the project: each rule is a small function
 that looks at the parsed request and returns Findings. Add a rule by writing
 a function and appending it to RULES. Every rule should have a test.
+
+
+RULES = [
+    rule_ignored_directives, rule_repeated_flags, rule_conflicting_memory, rule_conflicting_gpus,
+    rule_task_count_mismatch, rule_partition_limits, rule_possible_idle_hardware, rule_time,
+]
+
+
 """
 
 from __future__ import annotations
@@ -43,6 +51,7 @@ class Finding:
 @dataclass
 class Request:
     """The effective request after Slurm's 'last value wins' rule."""
+    # last value listed among many #SBATCH option lines
     nodes: int = 1
     ntasks: int = 1
     cpus_per_task: int = 1
@@ -53,6 +62,7 @@ class Request:
     gpu_model: str | None = None
     time_min: float | None = None
     partition: str | None = None
+    array_tasks: int = 1             # --array: Slurm runs this many copies, each with the request above
     directives: list[Directive] = field(default_factory=list)
     ignored: list[Directive] = field(default_factory=list)   # #SBATCH after the first command
     body: list[str] = field(default_factory=list)
@@ -138,7 +148,27 @@ def parse_sbatch(text: str) -> Request:
         except ValueError:
             req.time_min = None
     req.partition = eff.get("partition")
+    if "array" in eff:
+        req.array_tasks = parse_array_tasks(eff["array"]) or 1
     return req
+
+
+def parse_array_tasks(spec: str) -> int | None:
+    """Number of tasks in an --array spec, e.g. '0-499%20' -> 500, '1,3,5-7' -> 5,
+    '0-10:2' -> 6. None if the spec can't be read."""
+    spec = spec.split("%")[0]                     # %N only limits how many run at once
+    total = 0
+    try:
+        for part in spec.split(","):
+            rng, _, step = part.partition(":")
+            first, _, last = rng.partition("-")
+            first, last = int(first), int(last or first)
+            if last < first:
+                return None
+            total += (last - first) // int(step or 1) + 1
+    except ValueError:
+        return None
+    return total or None
 
 
 def _parse_gpus(req: Request, eff: dict, as_int) -> None:
@@ -177,6 +207,8 @@ def explain(req: Request) -> str:
     text = ", ".join(bits)
     text += f", for up to {_fmt_time(req.time_min)}" if req.time_min else " (no time limit set, so the partition default applies)"
     text += f", on the '{req.partition}' partition." if req.partition else " on the default partition."
+    if req.array_tasks > 1:
+        text += f" It's an array job: Slurm runs {req.array_tasks} tasks, each with these resources."
     return text
 
 
@@ -310,6 +342,11 @@ def rule_time(req: Request, partitions: dict) -> list[Finding]:
                         suggestion="If the job usually finishes sooner, lower --time; for long runs, checkpoint.")]
     return []
 
+
+# FUTURE (array-job goal, see "Planned tools" in mcp_server.py): rules for
+# unreadable --array specs, arrays over Sherlock's MaxArraySize, big arrays
+# with no %N throttle, $SLURM_ARRAY_TASK_ID never used in the body, and
+# very short tasks that would be better bundled into fewer, longer tasks.
 
 RULES = [
     rule_ignored_directives, rule_repeated_flags, rule_conflicting_memory, rule_conflicting_gpus,

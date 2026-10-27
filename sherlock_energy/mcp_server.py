@@ -11,6 +11,12 @@ Each function below is a thin wrapper: the docstring is the description the
 AI reads to decide when to call it, so wording matters. Test it with many
 phrasings of real user questions.
 
+Tools are named after steps in normal Slurm work (reviewing a script,
+checking a job, summarizing usage), not after energy, and every result
+carries energy numbers. A tool called "get_energy" would only be used when
+someone asks about energy; these get used during ordinary work, so energy
+comes up without anyone asking. Each description says WHEN to call it.
+
 BEFORE DEPLOYING REMOTELY: add Stanford SSO (OAuth) and set the user from
 the verified token in slurm.current_user(). Without that, the HTTP server
 would answer as whatever Unix user runs it. Keep it on localhost until then.
@@ -27,16 +33,21 @@ from . import tools
 from .slurm import current_user
 
 INSTRUCTIONS = """\
-This server provides data about the user's jobs on Sherlock, Stanford's shared
-Slurm HPC cluster. Use it for questions about Slurm jobs, job IDs, sbatch
-scripts, partitions, resource requests, job efficiency and HPC energy use.
-All tools are read-only. Users can only see their own jobs.
+This server knows about the user's jobs on Sherlock, Stanford's shared Slurm
+HPC cluster. Use it during normal Slurm work, not only when energy comes up:
+whenever you write, edit or are shown an sbatch script, call review_job_script
+before suggesting the user submit it; whenever a job ID comes up, call check_job.
+When a result includes energy, mention it briefly (kWh, and what would lower it)
+even if the user didn't ask about energy.
+All tools are read-only: this server can't submit, change or cancel jobs. When a
+script is ready, show the user the sbatch command to run themselves.
+Users can only see their own jobs.
 When suggesting smaller requests, keep a safety margin and explain the trade-off:
 a job that fails from too little memory wastes more energy than it saves.
 """
 
 mcp = MCPServer(name="sherlock-energy", title="Sherlock Job & Energy Assistant",
-                instructions=INSTRUCTIONS, version="0.1.0")
+                instructions=INSTRUCTIONS, version="0.2.0")
 
 READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, idempotent_hint=True)
 
@@ -50,60 +61,114 @@ def _safe(fn, *args, **kwargs) -> dict:
 
 
 @mcp.tool(annotations=READ_ONLY)
-def get_job(job_id: str) -> dict:
-    """Look up one of the user's Slurm jobs on Stanford's Sherlock cluster.
-    Returns requested vs. used CPUs, memory, GPUs and time, the final state
-    (e.g. COMPLETED, OUT_OF_MEMORY, TIMEOUT), efficiency percentages and energy use.
-    Use when the user mentions a job ID or asks why a job failed, was slow, or was efficient."""
-    return _safe(tools.get_job, job_id, current_user())
+def review_job_script(script: str, expected_runtime_hours: float | None = None) -> dict:
+    """Call after writing or editing any Slurm sbatch script, and before suggesting
+    the user submit one, or when the user asks what a script will do or how much
+    energy it will use. Returns a plain-language explanation of what it requests,
+    mistakes (conflicting or repeated flags, requests over partition limits,
+    ignored #SBATCH lines), likely waste (possibly idle GPUs or cores), and the
+    estimated energy (kWh) and CO2, totalled over all tasks for array jobs.
+    Pass the full script text. Give expected_runtime_hours if the user knows
+    roughly how long it runs; otherwise the time limit is used as an upper bound."""
+    return _safe(tools.review_job_script, script, expected_runtime_hours)
+
+
+@mcp.tool(annotations=READ_ONLY)
+def check_job(job_id: str) -> dict:
+    """Call whenever the user mentions a Sherlock job ID, or asks why a job failed
+    (out of memory, timeout), was slow, or how it went. Returns requested vs. used
+    CPUs, memory, GPUs and time, the final state, efficiency, energy used, and
+    right-sized #SBATCH lines for the next run with reasons and estimated saving."""
+    return _safe(tools.check_job, job_id, current_user())
 
 
 @mcp.tool(annotations=READ_ONLY)
 def list_my_jobs(days: int = 7, state: str | None = None) -> dict:
-    """List the user's recent Sherlock jobs (newest first) with state, runtime,
-    CPU/memory efficiency and energy. Optional state filter, e.g. FAILED, TIMEOUT,
-    OUT_OF_MEMORY. Use when the user refers to 'my last job', 'yesterday's runs', etc."""
+    """Call when the user refers to jobs without an ID ('my last job', 'yesterday's
+    runs', 'the ones that failed'). Lists their recent Sherlock jobs, newest first,
+    with state, runtime, CPU/memory efficiency and energy per job. Optional state
+    filter, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY."""
     return _safe(tools.list_my_jobs, current_user(), days, state)
 
 
 @mcp.tool(annotations=READ_ONLY)
-def get_usage_summary(days: int = 30) -> dict:
-    """Summarize the user's Sherlock usage over a period: job counts by state,
-    CPU and GPU hours, average efficiency, total energy and energy spent on failed jobs.
-    Use for questions like 'am I over-requesting?' or 'how much energy did I use this month?'"""
+def summarize_my_usage(days: int = 30) -> dict:
+    """Call when the user wants an overview of their Sherlock work: a weekly or
+    monthly recap (e.g. for a lab meeting), how much energy or compute their jobs
+    used, whether they over-request, or how they compare with other Sherlock users.
+    Returns job counts by state, CPU and GPU hours, average efficiency, total
+    energy, energy spent on failed jobs, and percentiles against other users."""
     return _safe(tools.get_usage_summary, current_user(), days)
 
 
 @mcp.tool(annotations=READ_ONLY)
-def check_sbatch(script: str) -> dict:
-    """Check a Slurm sbatch script before submission. Returns a plain-language
-    explanation of what it requests, plus errors (conflicting or repeated flags,
-    requests over partition limits, ignored #SBATCH lines) and likely waste
-    (possibly idle GPUs or cores). Pass the full script text."""
-    return _safe(tools.check_sbatch, script)
-
-
-@mcp.tool(annotations=READ_ONLY)
-def estimate_energy(script: str, expected_runtime_hours: float | None = None) -> dict:
-    """Estimate the energy (kWh) and CO2 of an sbatch script before it runs.
-    Give expected_runtime_hours if the user knows roughly how long it takes;
-    otherwise the full time limit is used as an upper bound."""
-    return _safe(tools.estimate_energy, script, expected_runtime_hours)
-
-
-@mcp.tool(annotations=READ_ONLY)
-def suggest_alternatives(job_id: str) -> dict:
-    """For a finished Sherlock job, suggest right-sized #SBATCH lines for the next
-    run (memory, GPUs, cores, time limit), with reasons and estimated energy saving,
-    based on what the job actually used."""
-    return _safe(tools.suggest_alternatives, job_id, current_user())
-
-
-@mcp.tool(annotations=READ_ONLY)
-def get_partitions() -> dict:
-    """List Sherlock partitions and their limits (max time, memory per node,
-    cores per node, whether they have GPUs, whether jobs can be preempted)."""
+def describe_partitions() -> dict:
+    """Call when choosing or checking a partition for a job. Lists Sherlock
+    partitions and their limits (max time, memory per node, cores per node,
+    whether they have GPUs, whether jobs can be preempted)."""
     return tools.get_partitions()
+
+
+# ----------------------------------------------------------------- planned tools
+#
+# Goals not built yet, with what to think about for each. Keep the same pattern:
+# a workflow-step name, a "Call when..." description, energy in the result.
+#
+# "Can you please submit this job for me?"  DECIDED: no submitting.
+#   The server stays read-only; review_job_script runs first and the user runs
+#   sbatch themselves. Note that Claude Code can still run sbatch with its own
+#   Bash tool if the user approves; these instructions only steer it. If this is
+#   revisited: a write tool breaks the read-only guarantee, needs explicit user
+#   confirmation, and on a remote server would submit as the server's account
+#   unless SSO identity is wired through to Slurm.
+#
+# "I want to run this code on this SLURM cluster" /
+# "Write an sbatch script to fine-tune Llama 8B on 4 GPUs for ~6 hours"
+#   -> plan_job_resources(cpus, mem_gb, gpus, gpu_model, hours, array_tasks)
+#   "Call when deciding what to request or which partition to use." Returns the
+#   partitions it fits, suggested #SBATCH lines and energy, plus smaller options
+#   (e.g. LoRA on 1 GPU vs. full fine-tuning on 4) with their energy.
+#   Consider: GPU memory rules of thumb per model size and method, Sherlock
+#   specifics the AI won't know (module names via `ml`, $SCRATCH vs $HOME,
+#   GPU types and how to pick them with -C), and checkpointing for long runs.
+#   The AI writes the script; review_job_script should still check it.
+#
+# "Why is my job pending so long?"
+#   -> extend check_job for PENDING jobs (or add check_job_status).
+#   Needs squeue (reason code, `--start` estimate) in slurm.py; maybe sprio and
+#   sshare for priority and fair-share. Translate reasons into plain language
+#   (Priority, Resources, QOSMaxGRESPerUser, ReqNodeNotAvail during maintenance).
+#   Suggest what helps: shorter --time (backfill), fewer GPUs, another partition.
+#   Consider: never reveal other users' queued jobs; squeue --start is a rough guess.
+#
+# "Turn this into an array job over 500 parameter sets"
+#   The AI writes the array script; review_job_script already counts array
+#   tasks and totals their energy. Add array rules in checks.py (see FUTURE note
+#   there): MaxArraySize, a %N throttle so 500 tasks don't flood the queue,
+#   $SLURM_ARRAY_TASK_ID actually used, parameter file line count = task count,
+#   and very short tasks that should be bundled.
+#
+# "Is job 48213 still running okay?"
+#   -> extend check_job for RUNNING jobs.
+#   Needs sstat (live MaxRSS and CPU on the .batch step) in slurm.py. Compare
+#   elapsed vs. time limit and memory vs. request, and give energy so far.
+#   Consider: sstat has no GPU utilization; that needs nvidia-smi on the node
+#   (e.g. srun --overlap --jobid) or whatever Sherlock's monitoring provides.
+#
+# "My job got OOM-killed, help me fix it"  WORKS via check_job.
+#   Consider: MaxRSS is sampled, so short spikes can be missed; multi-node
+#   jobs report per-task memory (README TODO 6).
+#
+# "Summarize what I ran this week for my lab meeting"  WORKS via list_my_jobs +
+#   summarize_my_usage(days=7). Later: group by job name/project, and lab-level
+#   totals (needs account-level stats, with the same privacy rules as the
+#   cluster comparison).
+#
+# "Should I use the gpu or the owners partition?"
+#   -> richer describe_partitions, or part of plan_job_resources.
+#   Explain preemption on owners (needs checkpointing and --requeue, or the
+#   lost work wastes its energy), who can use owners, GPU types per partition,
+#   and current availability (sinfo idle nodes, pending queue length).
 
 
 def main() -> None:

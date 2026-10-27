@@ -33,3 +33,17 @@ PARTITIONS = {
     "owners": {"max_time_min": 2 * 24 * 60, "max_mem_mb_per_node": 1_000_000, "max_cpus_per_node": 128, "gpus": True,
                "preemptible": True},
 }
+
+# Cluster-wide percentiles for "how do I compare?". MADE-UP shapes, not
+# Sherlock data; the real file would come from SRCC (format in tools.py).
+CLUSTER_STATS = {
+    "generated": "2026-10-26",
+    "period_days": 30,
+    "active_users": 1800,
+    "percentiles": {
+        "energy_kwh":            [round(0.4 * 1.075 ** i, 2) for i in range(1, 100)],
+        "cpu_efficiency_pct":    [round(8 + 0.85 * i) for i in range(1, 100)],
+        "memory_efficiency_pct": [round(5 + 0.8 * i) for i in range(1, 100)],
+        "failed_energy_pct":     [max(0, round((i - 40) * 0.8)) for i in range(1, 100)],
+    },
+}

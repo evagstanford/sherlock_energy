@@ -12,19 +12,39 @@ Security rules built in:
 
 from __future__ import annotations
 
+import bisect
+import json
 import math
+import os
 
-from . import checks, energy, slurm
+from . import checks, energy, sample_data, slurm
 
 # When is something worth mentioning? Tune these with real data.
 LOW_EFFICIENCY = 0.5          # below 50% of what was requested
 FAILED_STATES = {"FAILED", "OUT_OF_MEMORY", "TIMEOUT", "NODE_FAIL", "PREEMPTED"}
 ADVICE_URL = "https://sherlock-assist.stanford.edu/job/{job_id}"   # placeholder
+# Don't compare against a group so small that its percentiles describe individuals.
+MIN_USERS_FOR_COMPARISON = 20
 
 
 class NotYourJob(PermissionError):
     pass
 
+"""
+tools we have
+- s batch time
+- job energy kwh
+ - job summary 
+- get job
+- load own job
+- list my jobs
+- usage summary over time period
+- check sbatch script for mistakes
+- estimate sbatch script energy before it runs
+- suggested alternatives for re-running a job
+- get partitions 
+- 
+"""
 
 # ----------------------------------------------------------------- helpers
 
@@ -106,6 +126,11 @@ def get_job(job_id: str, user: str) -> dict:
     return _job_summary(_load_own_job(job_id, user))
 
 
+def check_job(job_id: str, user: str) -> dict:
+    """What happened in one of the user's jobs, plus right-sized lines for the next run."""
+    return {**get_job(job_id, user), "next_run_advice": suggest_alternatives(job_id, user)}
+
+
 def list_my_jobs(user: str, days: int = 7, state: str | None = None) -> dict:
     """The user's recent jobs, newest first, with key numbers."""
     jobs = slurm.fetch_user_jobs(user, days)
@@ -125,35 +150,137 @@ def list_my_jobs(user: str, days: int = 7, state: str | None = None) -> dict:
 
 
 def get_usage_summary(user: str, days: int = 30) -> dict:
-    """Totals and averages over a period: how efficient the user's jobs have been."""
-    jobs = slurm.fetch_user_jobs(user, days)
-    states: dict[str, int] = {}
-    cpu_alloc = cpu_used = gpu_hours = mem_req = mem_used = kwh = failed_kwh = 0.0
-    for j in jobs:
-        states[j.state] = states.get(j.state, 0) + 1
+    """Totals and averages over a period, and how they compare with other Sherlock users."""
+    return {**_usage_totals(user, days), "compared_to_other_users": compare_to_other_users(user)}
+
+
+def _usage_totals(user: str, days: int) -> dict:
+    t = UsageTotals()
+    for j in slurm.fetch_user_jobs(user, days):
+        t.add(j)
+    return t.result(days)
+
+
+class UsageTotals:
+    """Running totals over a user's jobs. build_stats.py uses the same class for
+    every user, so the comparison is computed exactly like a user's own summary."""
+
+    def __init__(self) -> None:
+        self.jobs = 0
+        self.states: dict[str, int] = {}
+        self.cpu_alloc = self.cpu_used = self.cpu_used_known = self.gpu_hours = 0.0
+        self.mem_req = self.mem_used = self.kwh = self.failed_kwh = 0.0
+
+    def add(self, j: slurm.Job) -> None:
+        self.jobs += 1
+        self.states[j.state] = self.states.get(j.state, 0) + 1
         h = (j.elapsed_min or 0) / 60
-        cpu_alloc += j.ncpus * h
-        cpu_used += (j.total_cpu_min or 0) / 60
-        gpu_hours += j.ngpus * h
+        self.cpu_alloc += j.ncpus * h
+        if j.total_cpu_min:                   # 0/None = not recorded (e.g. an export without job steps)
+            self.cpu_used += j.total_cpu_min / 60
+            self.cpu_used_known += j.ncpus * h
+        self.gpu_hours += j.ngpus * h
         if j.req_mem_mb and j.max_rss_mb:
-            mem_req += j.req_mem_mb * h
-            mem_used += min(j.max_rss_mb, j.req_mem_mb) * h
+            self.mem_req += j.req_mem_mb * h
+            self.mem_used += min(j.max_rss_mb, j.req_mem_mb) * h
         e = job_energy_kwh(j)["total_kwh"]
-        kwh += e
+        self.kwh += e
         if j.state in FAILED_STATES:
-            failed_kwh += e
+            self.failed_kwh += e
+
+    def result(self, days: int) -> dict:
+        return {
+            "days": days,
+            "jobs": self.jobs,
+            "jobs_by_state": self.states,
+            "cpu_hours_allocated": round(self.cpu_alloc, 1),
+            "cpu_hours_used": round(self.cpu_used, 1) if self.cpu_used_known else None,
+            "cpu_efficiency_pct": round(100 * self.cpu_used / self.cpu_used_known) if self.cpu_used_known else None,
+            "memory_efficiency_pct": round(100 * self.mem_used / self.mem_req) if self.mem_req else None,
+            "gpu_hours_allocated": round(self.gpu_hours, 1),
+            "energy_kwh": round(self.kwh, 2),
+            "energy_in_failed_jobs_kwh": round(self.failed_kwh, 2),
+            "failed_energy_pct": round(100 * self.failed_kwh / self.kwh) if self.kwh else None,
+        }
+
+
+# ----------------------------------------------------------------- comparison with other users
+#
+# Users can't read each other's jobs, so the comparison uses an anonymized
+# summary that SRCC would publish (e.g. a nightly admin job). It holds only
+# percentiles across active users, never names or job details:
+#
+#   {"generated": "2026-10-26", "period_days": 30, "active_users": 1843,
+#    "percentiles": {"energy_kwh": [p1, p2, ..., p99], "cpu_efficiency_pct": [...],
+#                    "memory_efficiency_pct": [...], "failed_energy_pct": [...]},
+#    "population": "active Sherlock users", "caveats": ["..."]}      # optional
+#
+# Each list is the 1st..99th percentile across users with at least one job in
+# the period; a metric the data doesn't have is left out. Set
+# SHERLOCK_ENERGY_STATS to the file's path. build_stats.py makes this file from
+# a sacct CSV export. Fake mode uses sample_data.CLUSTER_STATS when the
+# variable isn't set.
+
+COMPARED_METRICS = {
+    # metric: (what it means, which direction is better)
+    "energy_kwh": ("total energy of your jobs", None),
+    "cpu_efficiency_pct": ("share of requested CPU time actually used", "higher"),
+    "memory_efficiency_pct": ("share of requested memory actually used", "higher"),
+    "failed_energy_pct": ("share of your energy spent on jobs that failed", "lower"),
+}
+
+
+def _cluster_stats() -> dict | None:
+    path = os.environ.get("SHERLOCK_ENERGY_STATS")
+    if path:
+        with open(path) as fh:
+            return json.load(fh)
+    return sample_data.CLUSTER_STATS if slurm.fake_mode() else None
+
+
+def compare_to_other_users(user: str) -> dict:
+    """Where the user sits among other Sherlock users, as percentiles."""
+    try:
+        stats = _cluster_stats()
+    except (OSError, ValueError) as e:
+        return {"available": False, "reason": f"Couldn't read the cluster statistics file: {e}"}
+    if not stats:
+        return {"available": False,
+                "reason": "No cluster-wide statistics are configured yet (SHERLOCK_ENERGY_STATS is unset)."}
+    if stats.get("active_users", 0) < MIN_USERS_FOR_COMPARISON:
+        return {"available": False, "reason": "Too few users in the cluster statistics to compare fairly."}
+
+    mine = _usage_totals(user, stats["period_days"])
+    metrics = {}
+    for name, (meaning, better) in COMPARED_METRICS.items():
+        cuts, value = stats["percentiles"].get(name), mine.get(name)
+        if not cuts or value is None:
+            continue
+        metrics[name] = {
+            "meaning": meaning,
+            "yours": value,
+            "median_user": cuts[49],
+            "higher_than_pct_of_users": bisect.bisect_left(cuts, value),
+            "better_is": better,
+        }
     return {
-        "days": days,
-        "jobs": len(jobs),
-        "jobs_by_state": states,
-        "cpu_hours_allocated": round(cpu_alloc, 1),
-        "cpu_hours_used": round(cpu_used, 1),
-        "cpu_efficiency_pct": round(100 * cpu_used / cpu_alloc) if cpu_alloc else None,
-        "memory_efficiency_pct": round(100 * mem_used / mem_req) if mem_req else None,
-        "gpu_hours_allocated": round(gpu_hours, 1),
-        "energy_kwh": round(kwh, 2),
-        "energy_in_failed_jobs_kwh": round(failed_kwh, 2),
+        "available": True,
+        "period_days": stats["period_days"],
+        "compared_with": f"{stats['active_users']} {stats.get('population', 'active Sherlock users')}",
+        "stats_date": stats.get("generated"),
+        "metrics": metrics,
+        "note": "Using more energy than others isn't bad by itself; it often means more research. "
+                "The efficiency numbers show how much of the requested hardware was actually used.",
+        "data_caveats": stats.get("caveats", []),
     }
+
+
+# ----------------------------------------------------------------- sbatch scripts
+
+def review_job_script(script: str, expected_runtime_hours: float | None = None) -> dict:
+    """Everything worth knowing before submitting a script: what it asks for,
+    mistakes and likely waste, and estimated energy."""
+    return {**check_sbatch(script), "energy_estimate": estimate_energy(script, expected_runtime_hours)}
 
 
 def check_sbatch(script: str) -> dict:
@@ -168,6 +295,7 @@ def check_sbatch(script: str) -> dict:
             "gpus": req.gpus, "gpu_model": req.gpu_model,
             "time_limit_hours": round(req.time_min / 60, 2) if req.time_min else None,
             "partition": req.partition,
+            "array_tasks": req.array_tasks,
         },
         "findings": checks.findings_to_dicts(findings),
         "counts": {s: sum(f.severity == s for f in findings) for s in ("error", "warning", "info")},
@@ -181,12 +309,21 @@ def estimate_energy(script: str, expected_runtime_hours: float | None = None) ->
     (an upper bound, since most jobs end before their limit).
     """
     req = checks.parse_sbatch(script)
+    # estimate time
     hours = expected_runtime_hours or ((req.time_min or 120) / 60)
+    # estimate kwh from hours, mem, gpus, cpus
     est = energy.estimate_kwh(hours=hours, ncpus=req.total_cpus, mem_gb=(req.mem_mb_total or 0) / 1024,
                               ngpus=req.gpus, gpu_model=req.gpu_model)
     est["hours_assumed"] = round(hours, 2)
     est["assumption"] = ("expected runtime you gave" if expected_runtime_hours
                          else "the full time limit with all requested hardware busy (an upper bound)")
+    # array jobs: every task gets the same resources, so scale the whole estimate
+    est["array_tasks"] = req.array_tasks
+    if req.array_tasks > 1:
+        est["per_task_kwh"] = est["total_kwh"]
+        for k in ("total_kwh", "cpu_kwh", "gpu_kwh", "memory_kwh", "co2_kg"):
+            est[k] = round(est[k] * req.array_tasks, 3)
+        est["assumption"] += f", for each of {req.array_tasks} array tasks"
     return est
 
 
@@ -303,6 +440,7 @@ def job_end_summary(job_id: str, user: str) -> str | None:
     e = job_energy_kwh(job)
     saving = suggest_alternatives(job_id, user)["estimated_saving_kwh"]
     head = f"──── Sherlock job efficiency (job {job.job_id}) ────"
+    # gives advice url link
     tail = [f"Energy:  ~{e['total_kwh']} kWh" + (f" (about {saving} kWh could be saved)" if saving else ""),
             f"Advice:  {ADVICE_URL.format(job_id=job.job_id)}",
             f"   or run:  sh_energy {job.job_id} --advice"]

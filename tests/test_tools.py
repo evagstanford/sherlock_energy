@@ -94,6 +94,20 @@ def test_cannot_see_other_users_jobs():
         tools.get_job("5001", USER)
 
 
+def test_real_mode_ignores_username_env_vars(monkeypatch):
+    import os, pwd
+    from sherlock_energy.slurm import current_user
+    monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
+    for var in ("SHERLOCK_ENERGY_USER", "USER", "LOGNAME", "LNAME", "USERNAME"):
+        monkeypatch.setenv(var, "someone_else")
+    assert current_user() == pwd.getpwuid(os.getuid()).pw_name != "someone_else"
+
+
+def test_fake_mode_allows_username_override():
+    from sherlock_energy.slurm import current_user
+    assert current_user() == USER
+
+
 def test_rejects_bad_job_id():
     with pytest.raises(ValueError):
         tools.get_job("4417; rm -rf /", USER)
@@ -131,11 +145,142 @@ def test_usage_summary_counts_only_own_jobs():
     assert s["jobs"] == 4 and s["energy_in_failed_jobs_kwh"] > 0
 
 
+def test_check_job_includes_next_run_advice():
+    d = tools.check_job("4419", USER)
+    assert d["state"] == "OUT_OF_MEMORY" and "#SBATCH --mem=96G" in d["next_run_advice"]["suggested_lines"]
+
+
+# ---------------------------------------------------------------- energy before submitting
+
+@pytest.mark.parametrize("spec,n", [("0-499", 500), ("0-499%20", 500), ("1,3,5-7", 5),
+                                    ("0-10:2", 6), ("7", 1), ("oops", None), ("5-1", None)])
+def test_array_task_count(spec, n):
+    assert checks.parse_array_tasks(spec) == n
+
+
+def test_review_job_script_includes_energy():
+    d = tools.review_job_script(open("examples/good.sbatch").read(), expected_runtime_hours=4)
+    assert d["findings"] == [] and d["energy_estimate"]["total_kwh"] > 0
+
+
+def test_array_energy_is_total_over_tasks():
+    one = "#SBATCH -p normal -c 4 --mem=8G -t 1:00:00\npython run.py\n"
+    single = tools.review_job_script(one)["energy_estimate"]
+    array = tools.review_job_script("#SBATCH --array=0-499%20\n" + one)
+    assert array["request"]["array_tasks"] == 500
+    assert array["energy_estimate"]["per_task_kwh"] == single["total_kwh"]
+    assert array["energy_estimate"]["total_kwh"] == pytest.approx(500 * single["total_kwh"], rel=0.01)
+    assert "500 tasks" in array["explanation"]
+
+
+# ---------------------------------------------------------------- comparison with other users
+
+def test_compare_with_other_users():
+    c = tools.get_usage_summary(USER)["compared_to_other_users"]
+    assert c["available"] and c["period_days"] == 30
+    energy = c["metrics"]["energy_kwh"]
+    assert 0 <= energy["higher_than_pct_of_users"] <= 99 and energy["median_user"] > 0
+    assert c["metrics"]["failed_energy_pct"]["better_is"] == "lower"
+
+
+def test_no_comparison_without_stats(monkeypatch):
+    monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
+    monkeypatch.delenv("SHERLOCK_ENERGY_STATS", raising=False)
+    assert tools.compare_to_other_users(USER)["available"] is False
+
+
+def test_no_comparison_against_tiny_groups(monkeypatch, tmp_path):
+    import json
+    from sherlock_energy import sample_data
+    path = tmp_path / "stats.json"
+    path.write_text(json.dumps({**sample_data.CLUSTER_STATS, "active_users": 3}))
+    monkeypatch.setenv("SHERLOCK_ENERGY_STATS", str(path))
+    assert tools.compare_to_other_users(USER)["available"] is False
+
+
 # ---------------------------------------------------------------- MCP wrapper
 
 def test_mcp_lists_all_tools():
     import anyio
     from sherlock_energy.mcp_server import mcp
     names = {t.name for t in anyio.run(mcp.list_tools)}
-    assert names == {"get_job", "list_my_jobs", "get_usage_summary", "check_sbatch",
-                     "estimate_energy", "suggest_alternatives", "get_partitions"}
+    assert names == {"review_job_script", "check_job", "list_my_jobs", "summarize_my_usage",
+                     "describe_partitions"}
+
+
+def test_mcp_descriptions_say_when_to_call():
+    import anyio
+    from sherlock_energy.mcp_server import mcp
+    for t in anyio.run(mcp.list_tools):
+        assert "Call " in t.description, t.name
+
+
+# ---------------------------------------------------------------- CSV mode (sacct export)
+# Synthetic rows in the export's format. Never put real exports in the repo.
+
+CSV_HEADER = ("User,Group,GID,Account,JobID,JobIDRaw,Partition,State,Timelimit,NCPUS,ReqMem,NNodes,"
+              "Submit,Eligible,Start,End,Elapsed,SystemCPU,UserCPU,TotalCPU,NTasks,CPUTimeRAW,Suspended,"
+              "ReqTRES,AllocTRES,Constraints,MaxRSS,AveRSS,AveVMSize,MaxVMSize,MaxDiskWrite,MaxDiskRead,"
+              "AveDiskWrite,AveDiskRead,NGPUs,NodeList,ConsumedEnergyRaw")
+
+
+def _csv_row(user, job_id, raw_id, state, day, energy_j, gpus=0, partition="normal"):
+    gres = f",gres/gpu={gpus}" if gpus else ""
+    return (f'{user},grp,1,acct,{job_id},{raw_id},{partition},{state},1-00:00:00,8,32G,1,'
+            f'2026-09-{day:02d} 10:00:00 UTC,2026-09-{day:02d} 10:00:01 UTC,2026-09-{day:02d} 10:05:00 UTC,'
+            f'2026-09-{day:02d} 12:05:00 UTC,02:00:00,00:00:00,00:00:00,00:00:00,,57600,00:00:00,'
+            f'"billing=8,cpu=8,mem=32G,node=1{gres}","billing=8,cpu=8,energy={energy_j},mem=32G,node=1{gres}",'
+            f',,,,,,,,,{gpus},sh03-01n01,{energy_j}')
+
+
+@pytest.fixture
+def export_csv(tmp_path, monkeypatch):
+    rows = [_csv_row("jdoe", "100_1", "101", "COMPLETED", 25, 7_200_000, gpus=1, partition="gpu"),
+            _csv_row("jdoe", "102", "102", "CANCELLED by 123", 28, 3_600_000, partition='"serc,owners"'),
+            _csv_row("jdoe", "103", "103", "OUT_OF_MEMORY", 2, 360_000)]          # outside "last 7 days"
+    rows += [_csv_row(f"user{i:02d}", str(200 + i), str(200 + i), "FAILED" if i % 4 == 0 else "COMPLETED",
+                      20 + i % 10, 360_000 * (i + 1)) for i in range(25)]
+    path = tmp_path / "export.csv"
+    path.write_text(CSV_HEADER + "\n" + "\n".join(rows) + "\n")
+    monkeypatch.setenv("SHERLOCK_ENERGY_CSV", str(path))
+    monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
+    return path
+
+
+def test_csv_jobs_parse(export_csv):
+    from sherlock_energy import slurm
+    jobs = {j.job_id: j for j in slurm.fetch_user_jobs("jdoe", 365)}
+    assert set(jobs) == {"100_1", "102", "103"}
+    assert jobs["102"].state == "CANCELLED" and jobs["102"].partition == "serc,owners"
+    assert jobs["100_1"].submit == "2026-09-25T10:00:00" and jobs["100_1"].ngpus == 1
+    assert tools.get_job("100_1", "jdoe")["energy"]["total_kwh"] == 2.0     # 7.2 MJ, measured
+
+
+def test_csv_lookup_by_raw_id_and_owner_check(export_csv):
+    assert tools.get_job("101", "jdoe")["job_id"] == "100_1"
+    with pytest.raises(tools.NotYourJob):
+        tools.get_job("201", "jdoe")
+
+
+def test_csv_days_count_back_from_newest_job(export_csv):
+    from sherlock_energy import slurm
+    assert slurm.csv_data_end(str(export_csv)).isoformat() == "2026-09-29T10:00:00"
+    assert {j.job_id for j in slurm.fetch_user_jobs("jdoe", 7)} == {"100_1", "102"}
+
+
+def test_csv_missing_cpu_and_memory_show_as_not_recorded(export_csv):
+    s = tools.get_usage_summary("jdoe", 365)
+    assert s["cpu_efficiency_pct"] is None and s["memory_efficiency_pct"] is None and s["energy_kwh"] > 0
+
+
+def test_build_stats_from_csv(export_csv, tmp_path, monkeypatch):
+    import json
+    from sherlock_energy import build_stats
+    out = tmp_path / "stats.json"
+    build_stats.main([str(export_csv), "--days", "30", "--out", str(out)])
+    stats = json.loads(out.read_text())
+    assert stats["active_users"] == 26 and set(stats["percentiles"]) == {"energy_kwh", "failed_energy_pct"}
+    assert "jdoe" not in out.read_text() and "user01" not in out.read_text()
+    monkeypatch.setenv("SHERLOCK_ENERGY_STATS", str(out))
+    c = tools.compare_to_other_users("jdoe")
+    assert c["available"] and "energy_kwh" in c["metrics"] and c["data_caveats"]

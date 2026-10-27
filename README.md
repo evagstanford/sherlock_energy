@@ -20,11 +20,12 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/slurm.py` | Reads job data (`sacct`) and partitions (`sinfo`). Read-only. |
 | `sherlock_energy/checks.py` | Parses sbatch scripts, explains them in plain language, and runs the **error-catalog rules**. |
 | `sherlock_energy/energy.py` | Energy model. **Placeholder numbers: replace with the previous intern's model.** |
-| `sherlock_energy/tools.py` | The 7 tools + `job_end_summary()`. |
-| `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2). |
+| `sherlock_energy/tools.py` | The tools (script review, job check, usage summary + comparison with other users) and `job_end_summary()`. |
+| `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2), named after workflow steps. Also lists the planned tools and what to consider for each. |
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
+| `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
-| `tests/` | 29 tests; start of your test matrix. |
+| `tests/` | 50 tests; start of your test matrix. |
 | `examples/` | A messy and a clean sbatch script. |
 
 ## Try it (anywhere, with sample data)
@@ -44,6 +45,50 @@ python -m pytest -q
 Sample jobs: 4417 (idle GPUs, over-requested memory), 4418 (efficient),
 4419 (out of memory), 4420 (timeout, idle cores), 5001 (another user's; access denied).
 
+## On a sacct export (real data, on your laptop)
+
+The tools can read a comma-separated `sacct` export instead of running `sacct`.
+**The CSV stays where it is.** Point at it by path; never copy it into this repo
+(`.gitignore` blocks `*.csv` and `*_stats.json` as a safety net).
+
+```bash
+export SHERLOCK_ENERGY_CSV=~/Downloads/sacct_energy.csv     # turns on CSV mode
+unset SHERLOCK_ENERGY_FAKE
+
+# 1. Build the comparison file once per export (~25 s for 3M rows).
+#    Writes ~/Downloads/sacct_energy_stats.json: percentiles only, no usernames.
+python -m sherlock_energy.build_stats "$SHERLOCK_ENERGY_CSV" --days 30
+export SHERLOCK_ENERGY_STATS=~/Downloads/sacct_energy_stats.json
+
+# 2. Pick whose jobs to view: any username in the CSV's User column.
+export SHERLOCK_ENERGY_USER=<username>
+
+sh_energy recent --days 7        # "last 7 days" counts back from the newest job in the file
+sh_energy <job id>               # JobID (e.g. 42628253_6) or JobIDRaw both work
+sh_energy <job id> --advice
+```
+
+With Claude Code, pass the same variables to the MCP server:
+```bash
+claude mcp add sherlock-energy \
+  -e SHERLOCK_ENERGY_CSV=$HOME/Downloads/sacct_energy.csv \
+  -e SHERLOCK_ENERGY_STATS=$HOME/Downloads/sacct_energy_stats.json \
+  -e SHERLOCK_ENERGY_USER=<username> \
+  -- python -m sherlock_energy.mcp_server
+```
+
+Each lookup scans the file (a few seconds for 1 GB); the MCP server caches
+results while it runs. Partition limits still come from the example table in
+`sample_data.py`, since there's no `sinfo` off-cluster.
+
+What the current export (`sacct -X`, March to October 2026, 490 users) can and can't show:
+- **Energy: yes.** 99% of jobs have measured `ConsumedEnergy`. It looks node-level, though:
+  1-core jobs average ~180 W, so small jobs on shared nodes are over-counted.
+- **CPU and memory efficiency: no.** `TotalCPU` and `MaxRSS` live on job steps, which `-X` drops.
+  Re-export without `-X` to get them; CSV mode and `build_stats` already handle step rows.
+- **GPU model and utilization: no.** Only the GPU count is in `AllocTRES`.
+- **Job names and exit codes: no** (columns not exported).
+
 ## On Sherlock (real data)
 
 Leave `SHERLOCK_ENERGY_FAKE` unset. The CLI runs `sacct` as you, so you see only your jobs.
@@ -54,7 +99,12 @@ Local testing with Claude Code:
 ```bash
 claude mcp add sherlock-energy -- python -m sherlock_energy.mcp_server
 ```
-Then ask things like "check this sbatch script" or "why did job 4417 use so much energy?"
+Then ask things like "how much energy will this script use?", "how much energy have my jobs used?",
+"how do I compare to other Sherlock users?" or "why did job 4417 fail?"
+
+MCP tools: `review_job_script`, `check_job`, `list_my_jobs`, `summarize_my_usage`, `describe_partitions`.
+They're named after steps in normal Slurm work, not after energy, and every result includes energy,
+so the AI reaches for them during ordinary work and energy comes up without anyone asking.
 
 Remote (HTTP): `python -m sherlock_energy.mcp_server --http --port 8000`.
 **Do not expose this publicly until Stanford SSO is wired in** (see TODO 1).
@@ -75,7 +125,8 @@ How the output file is found and which user runs it depends on Sherlock's setup;
 4. **Partitions.** Check `fetch_partitions()` against real `sinfo` output; the sample limits are examples only.
 5. **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are guesses. Tune them with real job data.
 6. **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
-7. **Logging.** For impact measurement, log each tool call (user, tool, job ID, findings) — decide retention for pasted scripts.
+7. **Cluster comparison data.** Ask SRCC for an anonymized percentile file (format in `tools.py`, sample in `sample_data.CLUSTER_STATS`) and point `SHERLOCK_ENERGY_STATS` at it. Without it, the comparison says it's unavailable.
+8. **Logging.** For impact measurement, log each tool call (user, tool, job ID, findings) — decide retention for pasted scripts.
 
 ## Adding a rule to the error catalog
 
