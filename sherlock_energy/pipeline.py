@@ -172,7 +172,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--end", help="UTC date to stop before, YYYY-MM-DD (default: today)")
     ap.add_argument("--start", help="UTC date to start at, YYYY-MM-DD (default: --end minus --days)")
     ap.add_argument("--days", type=int, default=30, help="period length when --start is omitted (default 30)")
-    ap.add_argument("--stats-days", type=int, default=30, help="period the comparison stats cover (default 30)")
+    ap.add_argument("--stats-days", type=int, help="period the comparison stats cover (default: the exported period)")
     ap.add_argument("--no-stats", action="store_true", help="only export the CSV")
     a = ap.parse_args(argv)
 
@@ -180,12 +180,15 @@ def main(argv: list[str] | None = None) -> int:
     start = _utc_date(a.start) if a.start else end - timedelta(days=a.days)
     if start >= end:
         ap.error("--start must be before --end")
+    # Default to what was exported: a 1-day test labeled "30 days" would make every
+    # user's 30-day totals look 30x heavier than the rest of the cluster.
+    stats_days = a.stats_days or (end - start).days
 
     jobs, users = export(a.out, start.replace(tzinfo=None), end.replace(tzinfo=None))
     print(f"wrote {a.out}: {jobs:,} jobs from {users} users, {start:%Y-%m-%d} to {end:%Y-%m-%d} (UTC)")
     if a.no_stats:
         return 0
-    return build_stats.main([a.out, "--days", str(a.stats_days)])
+    return build_stats.main([a.out, "--days", str(stats_days)])
 
 
 if __name__ == "__main__":

@@ -264,7 +264,7 @@ def test_csv_lookup_by_raw_id_and_owner_check(export_csv):
 
 def test_csv_days_count_back_from_newest_job(export_csv):
     from sherlock_energy import slurm
-    assert slurm.csv_data_end(str(export_csv)).isoformat() == "2026-09-29T10:00:00"
+    assert slurm.csv_data_end(str(export_csv)).isoformat() == "2026-09-29T12:05:00"
     assert {j.job_id for j in slurm.fetch_user_jobs("jdoe", 7)} == {"100_1", "102"}
 
 
@@ -331,3 +331,29 @@ def test_pipeline_csv_works_in_csv_mode(tmp_path, monkeypatch):
     d = tools.get_job("900", USER)
     assert d["efficiency_pct"]["memory"] == 50 and d["efficiency_pct"]["cpu"] == 50
     assert [j["job_id"] for j in tools.list_my_jobs(USER, days=7)["jobs"]] == ["900"]
+
+
+def test_pipeline_stats_period_defaults_to_export_length(monkeypatch):
+    from sherlock_energy import pipeline
+    calls = []
+    monkeypatch.setattr(pipeline, "export", lambda out, start, end: (0, 0))
+    monkeypatch.setattr(pipeline.build_stats, "main", lambda argv: calls.append(argv) or 0)
+    pipeline.main(["--out", "x.csv", "--end", "2026-11-03", "--days", "1"])
+    pipeline.main(["--out", "x.csv", "--end", "2026-11-03", "--days", "1", "--stats-days", "7"])
+    assert calls == [["x.csv", "--days", "1"], ["x.csv", "--days", "7"]]
+
+
+def test_period_counts_jobs_by_end_not_submit(tmp_path, monkeypatch):
+    """A long job submitted before the period but ending inside it is counted, in
+    both the user's own summary and the cluster stats."""
+    from sherlock_energy import build_stats, slurm
+    long_job = _csv_row("jdoe", "300", "300", "COMPLETED", 29, 3_600_000).replace(
+        "2026-09-29 10:00:00 UTC,2026-09-29 10:00:01 UTC,2026-09-29 10:05:00 UTC",
+        "2026-09-20 10:00:00 UTC,2026-09-20 10:00:01 UTC,2026-09-20 10:05:00 UTC")
+    path = tmp_path / "export.csv"
+    short_job = _csv_row("user01", "301", "301", "COMPLETED", 29, 360_000)
+    path.write_text(CSV_HEADER + "\n" + long_job + "\n" + short_job + "\n")
+    monkeypatch.setenv("SHERLOCK_ENERGY_CSV", str(path))
+    monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
+    assert [j.job_id for j in slurm.fetch_user_jobs("jdoe", 1)] == ["300"]
+    assert build_stats.build(str(path), days=1)["jobs"] == 2

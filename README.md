@@ -112,6 +112,16 @@ In a one-day test (2026-11-02, 121k jobs), `MaxRSS`/`TotalCPU` were filled for 9
 `gres/gpuutil` for 6%, so CPU, memory and some GPU efficiency now work in CSV mode.
 The CSV holds every user's usernames and job names. It's written with mode 640 and `.gitignore` blocks it.
 
+The stats file covers the exported period unless you pass `--stats-days`, so a `--days 1` test is labeled 1 day, not 30.
+
+To feed a server running on GCP, set `GCS_DEST` and the job copies the stats file there when it finishes
+(also as `sacct_latest_stats.json`). The full CSV is copied only with `GCS_UPLOAD_CSV=1`.
+See the header of `examples/sacct_pipeline.sbatch` for `GCS_KEY_FILE`.
+
+```bash
+sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy examples/sacct_pipeline.sbatch
+```
+
 ## On Sherlock (real data)
 
 Leave `SHERLOCK_ENERGY_FAKE` unset. The CLI runs `sacct` as you, so you see only your jobs.

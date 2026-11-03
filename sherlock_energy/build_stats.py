@@ -29,18 +29,20 @@ def _base_id(row: dict[str, str]) -> str:
 
 
 def _jobs(path: str, cutoff: str):
-    """Jobs submitted after cutoff, one at a time. Step rows (4417.batch ...), if
-    the export has them, follow their job's main row, so they're grouped as they arrive."""
+    """Jobs that ended after cutoff (slurm.in_period, same rule as CSV mode), one at
+    a time. Step rows (4417.batch ...), if the export has them, follow their job's
+    main row, so they're grouped as they arrive."""
+    def ready(group):
+        return [j for j in slurm.csv_jobs(group) if slurm.in_period(j, cutoff)]
+
     with open(path, newline="") as fh:
         group: list[dict[str, str]] = []
         for row in csv.DictReader(fh):
-            if slurm._csv_time(row["Submit"]) < cutoff:
-                continue
             if group and _base_id(row) != _base_id(group[0]):
-                yield from slurm.csv_jobs(group)
+                yield from ready(group)
                 group = []
             group.append(row)
-        yield from slurm.csv_jobs(group)
+        yield from ready(group)
 
 
 def build(path: str, days: int = 30) -> dict:

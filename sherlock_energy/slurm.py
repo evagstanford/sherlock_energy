@@ -275,17 +275,24 @@ def _csv_user_rows(path: str, mtime: float, user: str) -> list[dict[str, str]]:
 
 @functools.lru_cache(maxsize=4)
 def csv_data_end(path: str, mtime: float = 0) -> datetime:
-    """Latest Submit time in the export. 'Last 7 days' counts back from here, not
-    from today, so an export from a few weeks ago still has a 'last week'."""
+    """Latest End time in the export. 'Last 7 days' counts back from here, not
+    from today, so an export from a few weeks ago still has a 'last week'.
+    End, not Submit, because pipeline.py picks jobs by when they ended."""
     with open(path, newline="") as fh:
-        col = next(csv.reader([fh.readline()])).index("Submit")
+        col = next(csv.reader([fh.readline()])).index("End")
         latest = ""
         for line in fh:
             # A plain split is fast; fall back to the csv parser when an earlier
             # column has a quoted comma (e.g. Partition "serc,owners").
             value = line.split(",", col + 1)[col] if '"' not in line else next(csv.reader([line]))[col]
-            latest = max(latest, value)
+            if value[:1].isdigit():                       # skip "Unknown" (still running)
+                latest = max(latest, value)
     return datetime.fromisoformat(_csv_time(latest))
+
+
+def in_period(job: Job, cutoff: str) -> bool:
+    """Job ended at or after cutoff. Jobs with no end time yet count as current."""
+    return not job.end[:1].isdigit() or job.end >= cutoff
 
 
 def _csv_fetch_job(path: str, job_id: str) -> Job | None:
@@ -298,7 +305,7 @@ def _csv_fetch_job(path: str, job_id: str) -> Job | None:
 def _csv_fetch_user_jobs(path: str, user: str, days: int) -> list[Job]:
     mtime = os.path.getmtime(path)
     cutoff = (csv_data_end(path, mtime) - timedelta(days=days)).isoformat()
-    return [j for j in csv_jobs(_csv_user_rows(path, mtime, user)) if j.submit >= cutoff]
+    return [j for j in csv_jobs(_csv_user_rows(path, mtime, user)) if in_period(j, cutoff)]
 
 
 # ----------------------------------------------------------------- public API
