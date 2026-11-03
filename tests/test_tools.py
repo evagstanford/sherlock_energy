@@ -284,3 +284,50 @@ def test_build_stats_from_csv(export_csv, tmp_path, monkeypatch):
     monkeypatch.setenv("SHERLOCK_ENERGY_STATS", str(out))
     c = tools.compare_to_other_users("jdoe")
     assert c["available"] and "energy_kwh" in c["metrics"] and c["data_caveats"]
+
+
+# ---------------------------------------------------------------- sacct pipeline
+
+def _sacct_line(**values) -> str:
+    from sherlock_energy.pipeline import EXPORT_FIELDS
+    return "|".join(values.get(f, "") for f in EXPORT_FIELDS)
+
+
+SACCT_DAY = "\n".join([
+    _sacct_line(User="jdoe", JobID="900", JobIDRaw="900", JobName="a|b", State="COMPLETED", NCPUS="4",
+                ReqMem="16G", NNodes="1", Submit="2026-10-01T09:00:00", Start="2026-10-01T10:00:00",
+                End="2026-10-01T12:00:00", Elapsed="02:00:00", TotalCPU="04:00:00", ConsumedEnergyRaw="3600000"),
+    _sacct_line(JobID="900.batch", JobIDRaw="900.batch", MaxRSS="2097152K", TRESUsageInAve="gres/gpuutil=40"),
+    _sacct_line(JobID="900.0", JobIDRaw="900.0", MaxRSS="8G", TRESUsageInAve="cpu=01:00:00,gres/gpuutil=75"),
+    _sacct_line(User="jdoe", JobID="901", JobIDRaw="901", State="COMPLETED", End="2026-10-02T00:00:05"),
+    _sacct_line(User="jdoe", JobID="902", JobIDRaw="902", State="RUNNING", End="Unknown"),
+    _sacct_line(JobID="903.batch", JobIDRaw="903.batch", MaxRSS="1G"),      # step without its job
+])
+
+
+def test_pipeline_folds_steps_into_one_row_per_job():
+    from datetime import datetime
+    from sherlock_energy import pipeline
+    rows = list(pipeline.jobs_ended_in(pipeline.parse_rows(SACCT_DAY),
+                                       datetime(2026, 10, 1), datetime(2026, 10, 2)))
+    assert [r["JobID"] for r in rows] == ["900"]          # 901 ends next day, 902 running, 903 orphan
+    job = rows[0]
+    assert job["JobName"] == "a|b" and job["MaxRSS"] == "8G" and job["NSteps"] == "2"
+    assert job["TRESUsageInAve"] == "gres/gpuutil=75" and job["End"] == "2026-10-01 12:00:00 UTC"
+
+
+def test_pipeline_csv_works_in_csv_mode(tmp_path, monkeypatch):
+    import csv
+    from datetime import datetime
+    from sherlock_energy import pipeline
+    path = tmp_path / "export.csv"
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=pipeline.OUTPUT_FIELDS)
+        w.writeheader()
+        w.writerows(pipeline.jobs_ended_in(pipeline.parse_rows(SACCT_DAY),
+                                           datetime(2026, 10, 1), datetime(2026, 10, 2)))
+    monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
+    monkeypatch.setenv("SHERLOCK_ENERGY_CSV", str(path))
+    d = tools.get_job("900", USER)
+    assert d["efficiency_pct"]["memory"] == 50 and d["efficiency_pct"]["cpu"] == 50
+    assert [j["job_id"] for j in tools.list_my_jobs(USER, days=7)["jobs"]] == ["900"]

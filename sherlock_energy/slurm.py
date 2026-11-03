@@ -190,12 +190,13 @@ def _build_jobs(rows: list[dict[str, str]]) -> list[Job]:
 
         # Peak memory: the largest MaxRSS over all steps (MaxRSS is per task;
         # for multi-node jobs this underestimates total use. Good enough to start.)
-        rss = [parse_mem_mb(s["MaxRSS"]) for s in steps]
+        # The main row counts too: pipeline.py exports fold the steps into it.
+        rss = [parse_mem_mb(s["MaxRSS"]) for s in [main, *steps]]
         rss = [x for x in rss if x]
         max_rss = max(rss) if rss else None
 
         gpu_util = None
-        for s in steps:
+        for s in [main, *steps]:
             u = parse_tres(s["TRESUsageInAve"]).get("gres/gpuutil")
             if u:
                 gpu_util = max(gpu_util or 0, float(u))

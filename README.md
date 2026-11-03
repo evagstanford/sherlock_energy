@@ -23,6 +23,7 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/tools.py` | The tools (script review, job check, usage summary + comparison with other users) and `job_end_summary()`. |
 | `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2), named after workflow steps. Also lists the planned tools and what to consider for each. |
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
+| `sherlock_energy/pipeline.py` | sacct → CSV export → comparison stats. Run on Sherlock via `examples/sacct_pipeline.sbatch`. |
 | `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
 | `tests/` | 50 tests; start of your test matrix. |
@@ -85,9 +86,31 @@ What the current export (`sacct -X`, March to October 2026, 490 users) can and c
 - **Energy: yes.** 99% of jobs have measured `ConsumedEnergy`. It looks node-level, though:
   1-core jobs average ~180 W, so small jobs on shared nodes are over-counted.
 - **CPU and memory efficiency: no.** `TotalCPU` and `MaxRSS` live on job steps, which `-X` drops.
-  Re-export without `-X` to get them; CSV mode and `build_stats` already handle step rows.
+  Exports from `pipeline.py` (below) include them.
 - **GPU model and utilization: no.** Only the GPU count is in `AllocTRES`.
 - **Job names and exit codes: no** (columns not exported).
+
+## Making a fresh sacct export (on Sherlock)
+
+`pipeline.py` makes the CSV that CSV mode and `build_stats` read, then builds the stats file:
+
+```bash
+cd sherlock_energy                                  # repo root
+sbatch examples/sacct_pipeline.sbatch               # last 30 days -> ../data/sacct_upto_<today>.csv + _stats.json
+sbatch examples/sacct_pipeline.sbatch --days 90     # extra options go to pipeline.py
+python -m sherlock_energy.pipeline --help
+```
+
+1. **Extract.** It runs `sacct -a` with job steps (no `-X`), one UTC day at a time.
+   Each job is kept only in the day it ended, so long jobs appear once and running jobs are skipped.
+2. **Transform.** Step rows are folded into the job's main row: the largest `MaxRSS`, and the
+   largest `gres/gpuutil` (kept in `TRESUsageInAve`). The result is one row per job, `User` first, with UTC times.
+   Without this, CSV-mode lookups miss the step rows, because steps have a blank `User`.
+3. **Stats.** It runs `build_stats` on the result. Use `--no-stats` to skip this.
+
+In a one-day test (2026-11-02, 121k jobs), `MaxRSS`/`TotalCPU` were filled for 99% of jobs and
+`gres/gpuutil` for 6%, so CPU, memory and some GPU efficiency now work in CSV mode.
+The CSV holds every user's usernames and job names. It's written with mode 640 and `.gitignore` blocks it.
 
 ## On Sherlock (real data)
 
