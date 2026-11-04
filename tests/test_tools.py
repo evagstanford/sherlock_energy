@@ -268,6 +268,13 @@ def test_csv_days_count_back_from_newest_job(export_csv):
     assert {j.job_id for j in slurm.fetch_user_jobs("jdoe", 7)} == {"100_1", "102"}
 
 
+def test_csv_period_names_export_dates(export_csv):
+    p = tools.get_usage_summary("jdoe", 7)["period"]
+    assert (p["from"], p["to"], p["days"]) == ("2026-09-22", "2026-09-29", 7)
+    assert "not today" in p["counts_back_from"]
+    assert tools.list_my_jobs("jdoe", 1000)["period"]["days"] == 365     # clamped like the fetch
+
+
 def test_csv_missing_cpu_and_memory_show_as_not_recorded(export_csv):
     s = tools.get_usage_summary("jdoe", 365)
     assert s["cpu_efficiency_pct"] is None and s["memory_efficiency_pct"] is None and s["energy_kwh"] > 0

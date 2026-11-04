@@ -139,6 +139,7 @@ def list_my_jobs(user: str, days: int = 7, state: str | None = None) -> dict:
     jobs.sort(key=lambda j: j.submit, reverse=True)
     return {
         "days": days,
+        "period": slurm.date_window(days),
         "count": len(jobs),
         "jobs": [{
             "job_id": j.job_id, "name": j.name, "state": j.state, "partition": j.partition,
@@ -158,7 +159,7 @@ def _usage_totals(user: str, days: int) -> dict:
     t = UsageTotals()
     for j in slurm.fetch_user_jobs(user, days):
         t.add(j)
-    return t.result(days)
+    return {**t.result(days), "period": slurm.date_window(days)}
 
 
 class UsageTotals:

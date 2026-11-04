@@ -8,3 +8,6 @@ __pycache__/
 
 # Pipeline job logs
 sacct_pipeline_*.log
+
+# Local MCP config: machine paths and the Sherlock user to answer as
+.mcp.json

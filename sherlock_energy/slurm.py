@@ -323,10 +323,28 @@ def fetch_job(job_id: str) -> Job | None:
     return next((j for j in jobs if j.job_id == str(job_id)), None)
 
 
-def fetch_user_jobs(user: str, days: int = 7) -> list[Job]:
+def _clamp_days(days: int) -> int:
+    return max(1, min(int(days), 365 if csv_path() else 90))
+
+
+def date_window(days: int) -> dict:
+    """The dates fetch_user_jobs(user, days) covers, so answers can name them.
+    With a CSV export the window ends at the export's newest job, not today:
+    'this month' asked in November may really mean the last weeks of the export."""
+    days = _clamp_days(days)
     if csv_path():
-        return _csv_fetch_user_jobs(csv_path(), user, max(1, min(int(days), 365)))
-    days = max(1, min(int(days), 90))
+        end = csv_data_end(csv_path(), os.path.getmtime(csv_path()))
+        basis = "newest job in the data export (not today)"
+    else:
+        end, basis = datetime.now(), "now"
+    return {"from": (end - timedelta(days=days)).date().isoformat(),
+            "to": end.date().isoformat(), "days": days, "counts_back_from": basis}
+
+
+def fetch_user_jobs(user: str, days: int = 7) -> list[Job]:
+    days = _clamp_days(days)
+    if csv_path():
+        return _csv_fetch_user_jobs(csv_path(), user, days)
     jobs = _build_jobs(_rows(_run_sacct(["-u", user, "-S", f"now-{days}days"])))
     return [j for j in jobs if j.user == user]   # fake mode returns everyone; filter here too
 
