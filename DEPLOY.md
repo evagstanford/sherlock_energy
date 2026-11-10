@@ -11,8 +11,9 @@ Time: about 45 minutes the first time. Cost at small scale: within the free tier
 to it (Cloud Run scales to zero when idle).
 
 The first deploy runs on **sample data** (`SHERLOCK_ENERGY_FAKE=1`). That lets you test
-sign-in end to end before any real job data is involved. Real data needs a decision with
-SRCC first (see "Before real users").
+sign-in end to end before any real job data is involved. Step 10 then switches it to the
+real data the nightly pipeline on Sherlock uploads. Check "Before real users" with SRCC
+before step 10.
 
 ---
 
@@ -201,6 +202,98 @@ gcloud run services logs read "$SERVICE" --region "$REGION" --limit 50
 Firestore → `oauth` collection in the console should now hold a `client:…`, a
 `session:…` and an `rt:…` document.
 
+## 10. Real data (nightly from Sherlock)
+
+Cloud Run can't run `sacct`, so a job on Sherlock exports the data each night and
+copies it to a private Cloud Storage bucket. Cloud Run mounts the bucket read-only.
+
+```
+Sherlock (scrontab, nightly)                    Google Cloud
+ sacct -a ─► pipeline.py ─► data/server/  ──►  gs://BUCKET/sherlock_energy/current/ ──► /data on Cloud Run
+                             users/<sunetid>.csv     (rsync)                               SHERLOCK_ENERGY_DATA_DIR=/data
+                             stats.json, partitions.json, meta.json
+```
+
+The server opens only `users/<signed-in SUNet ID>.csv`. Sherlock usernames are SUNet IDs,
+the same ID sign-in returns. The bucket still holds every user's jobs: keep it private.
+
+**a. Bucket, readable by the server:**
+
+```bash
+export BUCKET=$PROJECT_ID-sherlock-data
+gcloud storage buckets create "gs://$BUCKET" --location="$REGION" \
+  --uniform-bucket-level-access --public-access-prevention
+gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+  --member="serviceAccount:$SA" --role=roles/storage.objectViewer
+```
+
+**b. Upload account for Sherlock.** It can write to this bucket only.
+
+```bash
+gcloud iam service-accounts create sherlock-uploader --display-name="Sherlock nightly upload"
+export UPLOADER="sherlock-uploader@$PROJECT_ID.iam.gserviceaccount.com"
+gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+  --member="serviceAccount:$UPLOADER" --role=roles/storage.objectAdmin   # rsync needs list + delete
+gcloud iam service-accounts keys create sherlock-uploader.json --iam-account="$UPLOADER"
+```
+
+Copy `sherlock-uploader.json` to Sherlock, then delete your local copy:
+
+```bash
+scp sherlock-uploader.json <sunetid>@login.sherlock.stanford.edu:~/.config/sherlock-uploader.json
+ssh <sunetid>@login.sherlock.stanford.edu chmod 600 ~/.config/sherlock-uploader.json
+rm sherlock-uploader.json
+```
+
+If your organization blocks key creation (`iam.disableServiceAccountKeyCreation`), ask the
+cloud admins for an exception for this one account, or for Workload Identity Federation.
+
+**c. First run, by hand** (on a Sherlock login node, from the repo root):
+
+```bash
+sbatch --export=ALL,GCS_DEST=gs://$BUCKET/sherlock_energy,GCS_KEY_FILE=$HOME/.config/sherlock-uploader.json,GCS_PROJECT=$PROJECT_ID \
+  examples/sacct_pipeline.sbatch
+# when it's done:
+tail sacct_pipeline_<jobid>.log        # "wrote .../server: N jobs for M users" and "uploaded to ..."
+```
+
+Check from your laptop: `gcloud storage ls gs://$BUCKET/sherlock_energy/current/` lists
+`meta.json`, `stats.json`, `partitions.json` and `users/`.
+
+**d. Every night:** follow `examples/sacct_pipeline.scrontab` (fill in the repo path,
+bucket and key path, add `GCS_PROJECT=$PROJECT_ID` to the command line, then `scrontab -e`).
+
+**e. Point the server at it** and turn off sample data:
+
+```bash
+gcloud run services update "$SERVICE" --region "$REGION" \
+  --execution-environment gen2 --memory 1Gi \
+  --add-volume name=data,type=cloud-storage,bucket="$BUCKET",readonly=true,mount-options="only-dir=sherlock_energy/current" \
+  --add-volume-mount volume=data,mount-path=/data \
+  --update-env-vars SHERLOCK_ENERGY_DATA_DIR=/data \
+  --remove-env-vars SHERLOCK_ENERGY_FAKE
+```
+
+- `--memory 1Gi`: the heaviest users have 100k+ jobs a month, parsed in memory.
+- From now on, a redeploy with the step 7 command would put `SHERLOCK_ENERGY_FAKE=1` back.
+  Use `gcloud run deploy "$SERVICE" --source . --region "$REGION"` alone for code changes:
+  it keeps the settings, volume and secrets.
+
+**f. Check it:** in Claude, ask *"Summarize my Sherlock usage for the last 30 days"*.
+The answer should name the export's dates and compare you with the other users. If you
+have no jobs in the period, it says none were found. Each user's first question after
+a restart or a new upload takes a few seconds; later ones are cached.
+
+Data is as fresh as the last export: it covers jobs that **finished** by midnight UTC.
+Running and pending jobs aren't in it.
+
+| Symptom | Fix |
+|---|---|
+| Answers still use sample data (jobs 4417 ...) | `SHERLOCK_ENERGY_FAKE` is still set. Run step e's `--remove-env-vars` again. |
+| "No such file ... /data/meta.json" in the logs | The mount is empty: check `gcloud storage ls gs://$BUCKET/sherlock_energy/current/`, and that `only-dir` matches it. |
+| 403 in the pipeline log on upload | The uploader key or `GCS_PROJECT` is wrong. `gcloud storage ls gs://$BUCKET` with the key active should work. |
+| The comparison says "unavailable" | No `stats.json` in `current/`: the job ran with `--no-stats`. |
+
 ---
 
 ## Day-to-day operations
@@ -285,11 +378,10 @@ gcloud run services update "$SERVICE" --region "$REGION" --update-labels "rotate
 
 ## Before real users
 
-1. **Job data.** Cloud Run can't run `sacct`. Agree with SRCC how job data reaches the
-   server, and make every query filter by the signed-in user. Then remove
-   `SHERLOCK_ENERGY_FAKE=1`. CSV mode (`SHERLOCK_ENERGY_CSV`) reads a local file, so on Cloud
-   Run it would need a mounted Cloud Storage volume, and that file holds every user's jobs.
-   Treat it accordingly.
+1. **Job data.** Step 10 copies every user's finished jobs (no job paths or node lists,
+   but job names) to a Cloud Storage bucket each night. Confirm with SRCC that a
+   cluster-wide `sacct -a` export leaving Sherlock this way is OK, and who owns the
+   bucket and the upload key. Each query only reads the signed-in user's file.
 2. **Identity rule.** Confirm with University IT that every stanford.edu Google account's
    primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email
    address.

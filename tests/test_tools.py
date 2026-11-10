@@ -7,7 +7,7 @@ real or synthetic sbatch case you collect.
 
 import pytest
 
-from sherlock_energy import checks, tools
+from sherlock_energy import checks, sample_data, slurm, tools
 from sherlock_energy.slurm import parse_duration_min, parse_mem_mb
 
 USER = "jdoe"
@@ -364,3 +364,59 @@ def test_period_counts_jobs_by_end_not_submit(tmp_path, monkeypatch):
     monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
     assert [j.job_id for j in slurm.fetch_user_jobs("jdoe", 1)] == ["300"]
     assert build_stats.build(str(path), days=1)["jobs"] == 2
+
+
+# ---------------------------------------------------------------- data-dir mode (Cloud Run)
+
+@pytest.fixture
+def data_dir(export_csv, tmp_path, monkeypatch):
+    """server_data.py folder built from the CSV-mode export, used in data-dir mode."""
+    from sherlock_energy import build_stats, server_data
+    stats = tmp_path / "stats_in.json"
+    build_stats.main([str(export_csv), "--days", "30", "--out", str(stats)])
+    out = tmp_path / "server"
+    server_data.build(str(export_csv), str(out), str(stats), partitions=False)
+    for var in ("SHERLOCK_ENERGY_CSV", "SHERLOCK_ENERGY_FAKE", "SHERLOCK_ENERGY_STATS"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("SHERLOCK_ENERGY_DATA_DIR", str(out))
+    return out
+
+
+def test_server_data_layout(data_dir):
+    import json
+    meta = json.loads((data_dir / "meta.json").read_text())
+    assert meta["data_end"] == "2026-09-29T12:05:00" and meta["users"] == 26
+    assert (data_dir / "users" / "jdoe.csv").read_text().count("\n") == 4      # header + 3 jobs
+    assert (data_dir / "stats.json").exists() and not (data_dir / "partitions.json").exists()
+
+
+def test_data_dir_matches_csv_mode(data_dir, export_csv, monkeypatch):
+    from_dir = (tools.list_my_jobs("jdoe", days=7), tools.get_usage_summary("jdoe", 30),
+                tools.get_job("101", "jdoe"))
+    monkeypatch.delenv("SHERLOCK_ENERGY_DATA_DIR")
+    monkeypatch.setenv("SHERLOCK_ENERGY_CSV", str(export_csv))
+    monkeypatch.setenv("SHERLOCK_ENERGY_STATS", str(data_dir / "stats.json"))
+    from_csv = (tools.list_my_jobs("jdoe", days=7), tools.get_usage_summary("jdoe", 30),
+                tools.get_job("101", "jdoe"))
+    for a, b in zip(from_dir, from_csv):
+        a.pop("period", None), b.pop("period", None)
+    assert from_dir == from_csv
+    assert from_dir[1]["compared_to_other_users"]["available"]
+
+
+def test_data_dir_only_reads_own_file(data_dir):
+    with pytest.raises(tools.NotYourJob):
+        tools.get_job("201", "jdoe")              # user01's job
+    assert tools.get_job("201", "user01")["job_id"] == "201"
+    assert slurm.fetch_job("201") is None         # no user: never searched
+    assert tools.list_my_jobs("nobody", 30)["jobs"] == []
+    assert tools.list_my_jobs("../users/jdoe", 30)["jobs"] == []   # not a username: no path
+
+
+def test_data_dir_period_and_partitions(data_dir):
+    import json
+    w = slurm.date_window(7)
+    assert w["to"] == "2026-09-29" and "nightly export" in w["counts_back_from"]
+    assert slurm.fetch_partitions() is sample_data.PARTITIONS
+    (data_dir / "partitions.json").write_text(json.dumps({"normal": {"max_time_min": 2880}}))
+    assert slurm.fetch_partitions() == {"normal": {"max_time_min": 2880}}

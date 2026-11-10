@@ -25,6 +25,7 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
 | `sherlock_energy/pipeline.py` | sacct → CSV export → comparison stats. Run on Sherlock via `examples/sacct_pipeline.sbatch`. |
 | `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
+| `sherlock_energy/server_data.py` | Splits an export into one CSV per user + `meta.json`: the folder the Cloud Run server reads. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
 | `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
 | `tests/` | 80 tests (30 for sign-in, in `test_auth.py`); start of your test matrix. |
@@ -115,9 +116,21 @@ The CSV holds every user's usernames and job names. It's written with mode 640 a
 
 The stats file covers the exported period unless you pass `--stats-days`, so a `--days 1` test is labeled 1 day, not 30.
 
-To feed a server running on GCP, set `GCS_DEST` and the job copies the stats file there when it finishes
-(also as `sacct_latest_stats.json`). The full CSV is copied only with `GCS_UPLOAD_CSV=1`.
-See the header of `examples/sacct_pipeline.sbatch` for `GCS_KEY_FILE`.
+4. **Server data.** `--server-dir` (the sbatch passes `$DATA_DIR/server`) splits the export into
+   `users/<user>.csv` (only the columns the server reads), plus `stats.json`, `partitions.json`
+   (from `sinfo`) and `meta.json`. See `sherlock_energy/server_data.py`.
+
+To feed the server on GCP, set `GCS_DEST`: the job mirrors the server folder to `$GCS_DEST/current/`,
+which Cloud Run mounts (`SHERLOCK_ENERGY_DATA_DIR`). Setup, and running it nightly with
+`examples/sacct_pipeline.scrontab`: DEPLOY.md step 10. The full CSV is copied only with `GCS_UPLOAD_CSV=1`.
+The sbatch keeps the 7 newest dated CSVs in `$DATA_DIR` and deletes older ones.
+
+Try data-dir mode locally on an existing export:
+```bash
+python -m sherlock_energy.server_data ~/Downloads/sacct_energy.csv --stats ~/Downloads/sacct_energy_stats.json \
+  --out ~/Downloads/server_data --no-partitions
+SHERLOCK_ENERGY_DATA_DIR=~/Downloads/server_data SHERLOCK_ENERGY_USER=<username> sh_energy recent --days 7
+```
 
 ```bash
 sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy examples/sacct_pipeline.sbatch
@@ -166,7 +179,7 @@ How the output file is found and which user runs it depends on Sherlock's setup;
    - **Confirm with University IT** that every stanford.edu Google account's primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email; a functional or sponsored account whose address happened to equal someone's SUNet ID would see their jobs. Safer long-term: Stanford's own OIDC login (which returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup on the Google account ID.
    - **Rate limits**: `/register`, `/authorize` and `/token` are public. Put Cloud Armor (or a per-IP limit) in front, and keep `--max-instances` set.
    - **Sign-out delay**: access tokens are checked by signature only, so they work for up to 15 min after sign-out or a detected stolen token, and someone who leaves Stanford keeps access until their 30-day sign-in expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
-   - **Data source**: Cloud Run can't run `sacct`. Decide with SRCC how job data reaches the server, and filter by the signed-in user inside the query.
+   - **Data source**: built (nightly export → Cloud Storage → `SHERLOCK_ENERGY_DATA_DIR`, DEPLOY.md step 10). Confirm with SRCC that the export may leave Sherlock.
 2. **Energy model.** Replace `energy.POWER` (and the formula if needed) with the previous intern's method and Sherlock's real CPU/GPU power figures and PUE.
 3. **Ask SRCC:** Is `ConsumedEnergy` recorded (which plugin: RAPL or IPMI)? Is GPU utilization (`gres/gpuutil`) recorded? Can the epilog append to job output?
 4. **Partitions.** Check `fetch_partitions()` against real `sinfo` output; the sample limits are examples only.

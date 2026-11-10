@@ -1,18 +1,21 @@
 #!/bin/bash
-# Export every user's finished jobs from sacct and rebuild the comparison stats.
+# Export every user's finished jobs from sacct, rebuild the comparison stats and
+# the folder the Cloud Run server reads, and (optionally) upload it.
 #   sbatch examples/sacct_pipeline.sbatch                 # last 30 days
 #   sbatch examples/sacct_pipeline.sbatch --days 90       # any pipeline.py options
-# Writes $DATA_DIR/sacct_upto_<today>.csv and its _stats.json (default DATA_DIR: ../data).
-# Submit from the repo root.
+# Writes, in $DATA_DIR (default ../data):
+#   sacct_upto_<today>.csv, sacct_upto_<today>_stats.json, server/ (one CSV per user, see server_data.py)
+# Submit from the repo root. To run it every night, see examples/sacct_pipeline.scrontab.
 #
-# Optional upload to Google Cloud Storage for the GCP-hosted server:
+# Upload to Google Cloud Storage for the GCP-hosted server:
 #   sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy examples/sacct_pipeline.sbatch
 #   GCS_DEST        where to copy; unset = no upload
+#                   $GCS_DEST/current/  <- server/ folder, mirrored (Cloud Run mounts this)
+#                   $GCS_DEST/sacct_latest_stats.json and the dated stats file
 #   GCS_KEY_FILE    service-account key (chmod 600) that can only write to that bucket;
 #                   unset = whatever account `gcloud auth list` shows as active
-#   GCS_UPLOAD_CSV  1 = also copy the full CSV. Off by default: it holds every user's
-#                   usernames and job names; the stats file is anonymized.
-# The stats file is also copied as sacct_latest_stats.json so the server has a fixed path.
+#   GCS_UPLOAD_CSV  1 = also copy the full CSV. Off by default; the per-user files in
+#                   current/ already hold the same rows, so keep the bucket private either way.
 #SBATCH --job-name=sacct_pipeline
 #SBATCH --time=02:00:00
 #SBATCH --cpus-per-task=1
@@ -25,10 +28,14 @@ DATA_DIR=${DATA_DIR:-$REPO/../data}   # override: sbatch --export=ALL,DATA_DIR=.
 END=$(date -u +%Y-%m-%d)
 CSV="$DATA_DIR/sacct_upto_${END}.csv"
 STATS="$DATA_DIR/sacct_upto_${END}_stats.json"
+SERVER_DIR="$DATA_DIR/server"
 cd "$REPO"
-python3 -m sherlock_energy.pipeline --out "$CSV" --end "$END" "$@"
+python3 -m sherlock_energy.pipeline --out "$CSV" --end "$END" --server-dir "$SERVER_DIR" "$@"
 
 if [[ -n "${GCS_DEST:-}" ]]; then
+    if ! type ml >/dev/null 2>&1; then   # scrontab runs have no module command yet
+        set +u; source /etc/profile; set -u
+    fi
     ml system google-cloud-sdk/448.0.0
     # Don't inherit the submitter's gcloud project/quota project (e.g. sdss-it-ops):
     # the service account has no rights there. LEGACY = bill the bucket's own project.
@@ -37,12 +44,25 @@ if [[ -n "${GCS_DEST:-}" ]]; then
     if [[ -n "${GCS_KEY_FILE:-}" ]]; then
         export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$GCS_KEY_FILE
     fi
+    DEST=${GCS_DEST%/}
+    # Mirror the server folder. Users with no jobs in the period lose their file.
+    # meta.json goes last so the server's dates never run ahead of the user files.
+    gcloud storage rsync --recursive --delete-unmatched-destination-objects \
+        "$SERVER_DIR/users" "$DEST/current/users"
+    for f in stats.json partitions.json meta.json; do
+        if [[ -f "$SERVER_DIR/$f" ]]; then gcloud storage cp "$SERVER_DIR/$f" "$DEST/current/$f"; fi
+    done
     if [[ -f "$STATS" ]]; then   # absent with --no-stats
-        gcloud storage cp "$STATS" "${GCS_DEST%/}/"
-        gcloud storage cp "$STATS" "${GCS_DEST%/}/sacct_latest_stats.json"
+        gcloud storage cp "$STATS" "$DEST/"
+        gcloud storage cp "$STATS" "$DEST/sacct_latest_stats.json"
     fi
     if [[ "${GCS_UPLOAD_CSV:-0}" == 1 ]]; then
-        gcloud storage cp "$CSV" "${GCS_DEST%/}/"
+        gcloud storage cp "$CSV" "$DEST/"
     fi
-    echo "uploaded to $GCS_DEST"
+    echo "uploaded to $DEST"
 fi
+
+# Keep the last 7 dated exports on Sherlock; older ones only take up space.
+ls -1t "$DATA_DIR"/sacct_upto_*.csv 2>/dev/null | tail -n +8 | while read -r old; do
+    rm -f -- "$old" "${old%.csv}_stats.json"
+done
