@@ -264,8 +264,15 @@ def test_csv_lookup_by_raw_id_and_owner_check(export_csv):
 
 def test_csv_days_count_back_from_newest_job(export_csv):
     from sherlock_energy import slurm
-    assert slurm.csv_data_end(str(export_csv)).isoformat() == "2026-09-29T10:00:00"
+    assert slurm.csv_data_end(str(export_csv)).isoformat() == "2026-09-29T12:05:00"
     assert {j.job_id for j in slurm.fetch_user_jobs("jdoe", 7)} == {"100_1", "102"}
+
+
+def test_csv_period_names_export_dates(export_csv):
+    p = tools.get_usage_summary("jdoe", 7)["period"]
+    assert (p["from"], p["to"], p["days"]) == ("2026-09-22", "2026-09-29", 7)
+    assert "not today" in p["counts_back_from"]
+    assert tools.list_my_jobs("jdoe", 1000)["period"]["days"] == 365     # clamped like the fetch
 
 
 def test_csv_missing_cpu_and_memory_show_as_not_recorded(export_csv):
@@ -284,3 +291,76 @@ def test_build_stats_from_csv(export_csv, tmp_path, monkeypatch):
     monkeypatch.setenv("SHERLOCK_ENERGY_STATS", str(out))
     c = tools.compare_to_other_users("jdoe")
     assert c["available"] and "energy_kwh" in c["metrics"] and c["data_caveats"]
+
+
+# ---------------------------------------------------------------- sacct pipeline
+
+def _sacct_line(**values) -> str:
+    from sherlock_energy.pipeline import EXPORT_FIELDS
+    return "|".join(values.get(f, "") for f in EXPORT_FIELDS)
+
+
+SACCT_DAY = "\n".join([
+    _sacct_line(User="jdoe", JobID="900", JobIDRaw="900", JobName="a|b", State="COMPLETED", NCPUS="4",
+                ReqMem="16G", NNodes="1", Submit="2026-10-01T09:00:00", Start="2026-10-01T10:00:00",
+                End="2026-10-01T12:00:00", Elapsed="02:00:00", TotalCPU="04:00:00", ConsumedEnergyRaw="3600000"),
+    _sacct_line(JobID="900.batch", JobIDRaw="900.batch", MaxRSS="2097152K", TRESUsageInAve="gres/gpuutil=40"),
+    _sacct_line(JobID="900.0", JobIDRaw="900.0", MaxRSS="8G", TRESUsageInAve="cpu=01:00:00,gres/gpuutil=75"),
+    _sacct_line(User="jdoe", JobID="901", JobIDRaw="901", State="COMPLETED", End="2026-10-02T00:00:05"),
+    _sacct_line(User="jdoe", JobID="902", JobIDRaw="902", State="RUNNING", End="Unknown"),
+    _sacct_line(JobID="903.batch", JobIDRaw="903.batch", MaxRSS="1G"),      # step without its job
+])
+
+
+def test_pipeline_folds_steps_into_one_row_per_job():
+    from datetime import datetime
+    from sherlock_energy import pipeline
+    rows = list(pipeline.jobs_ended_in(pipeline.parse_rows(SACCT_DAY),
+                                       datetime(2026, 10, 1), datetime(2026, 10, 2)))
+    assert [r["JobID"] for r in rows] == ["900"]          # 901 ends next day, 902 running, 903 orphan
+    job = rows[0]
+    assert job["JobName"] == "a|b" and job["MaxRSS"] == "8G" and job["NSteps"] == "2"
+    assert job["TRESUsageInAve"] == "gres/gpuutil=75" and job["End"] == "2026-10-01 12:00:00 UTC"
+
+
+def test_pipeline_csv_works_in_csv_mode(tmp_path, monkeypatch):
+    import csv
+    from datetime import datetime
+    from sherlock_energy import pipeline
+    path = tmp_path / "export.csv"
+    with open(path, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=pipeline.OUTPUT_FIELDS)
+        w.writeheader()
+        w.writerows(pipeline.jobs_ended_in(pipeline.parse_rows(SACCT_DAY),
+                                           datetime(2026, 10, 1), datetime(2026, 10, 2)))
+    monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
+    monkeypatch.setenv("SHERLOCK_ENERGY_CSV", str(path))
+    d = tools.get_job("900", USER)
+    assert d["efficiency_pct"]["memory"] == 50 and d["efficiency_pct"]["cpu"] == 50
+    assert [j["job_id"] for j in tools.list_my_jobs(USER, days=7)["jobs"]] == ["900"]
+
+
+def test_pipeline_stats_period_defaults_to_export_length(monkeypatch):
+    from sherlock_energy import pipeline
+    calls = []
+    monkeypatch.setattr(pipeline, "export", lambda out, start, end: (0, 0))
+    monkeypatch.setattr(pipeline.build_stats, "main", lambda argv: calls.append(argv) or 0)
+    pipeline.main(["--out", "x.csv", "--end", "2026-11-03", "--days", "1"])
+    pipeline.main(["--out", "x.csv", "--end", "2026-11-03", "--days", "1", "--stats-days", "7"])
+    assert calls == [["x.csv", "--days", "1"], ["x.csv", "--days", "7"]]
+
+
+def test_period_counts_jobs_by_end_not_submit(tmp_path, monkeypatch):
+    """A long job submitted before the period but ending inside it is counted, in
+    both the user's own summary and the cluster stats."""
+    from sherlock_energy import build_stats, slurm
+    long_job = _csv_row("jdoe", "300", "300", "COMPLETED", 29, 3_600_000).replace(
+        "2026-09-29 10:00:00 UTC,2026-09-29 10:00:01 UTC,2026-09-29 10:05:00 UTC",
+        "2026-09-20 10:00:00 UTC,2026-09-20 10:00:01 UTC,2026-09-20 10:05:00 UTC")
+    path = tmp_path / "export.csv"
+    short_job = _csv_row("user01", "301", "301", "COMPLETED", 29, 360_000)
+    path.write_text(CSV_HEADER + "\n" + long_job + "\n" + short_job + "\n")
+    monkeypatch.setenv("SHERLOCK_ENERGY_CSV", str(path))
+    monkeypatch.delenv("SHERLOCK_ENERGY_FAKE")
+    assert [j.job_id for j in slurm.fetch_user_jobs("jdoe", 1)] == ["300"]
+    assert build_stats.build(str(path), days=1)["jobs"] == 2

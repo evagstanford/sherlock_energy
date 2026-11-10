@@ -44,11 +44,28 @@ from .slurm import current_user
 
 INSTRUCTIONS = """\
 This server knows about the user's jobs on Sherlock, Stanford's shared Slurm
-HPC cluster. Use it during normal Slurm work, not only when energy comes up:
+high performance computing cluster. Use it during normal Slurm work, not only when energy comes up:
 whenever you write, edit or are shown an sbatch script, call review_job_script
 before suggesting the user submit it; whenever a job ID comes up, call check_job.
-When a result includes energy, mention it briefly (kWh, and what would lower it)
-even if the user didn't ask about energy.
+When a result includes energy, mention it briefly (kWh, an equivalence example, and what would lower it)
+even if the user didn't ask about energy. Use these as equivalence examples:
+1 kWh: Watch an LED TV for 20 hours
+5 kWh: Watch an LED TV for 100 hours
+10 kWh: Charge a smartphone 800 times
+50 kWh:	Charge a laptop 1000 times
+100 kWh:	Power a typical US home for 3 days
+500 kWh:	Power a typical US home for 16 days
+1000 kWh: Power a typical US home for 1 whole month
+1500 kWh: Run a home electric water heater for 5 entire months
+2000 kWh: Drive an Electric Vehicle for 8000 miles (drive from SF to Boston 2.5 times)
+2500 kWh: 1 Year of average EV driving (~10k miles)
+3000 kWh: Power a whole modern apartment for an entire year
+3500 kWh: Watch TV 8 hours every day for 25 entire years
+4000 kWh: Power a typical US home for over 4 entire months
+4500 kWh: The entire lifetime energy of a home's lighting setup
+
+When reporting an equivalent example, use these as units. For example, if a user totaled 156,400 kWh, you 
+could say "What you have used in total is roughly the same as powering a household for 13 full years." 
 All tools are read-only: this server can't submit, change or cancel jobs. When a
 script is ready, show the user the sbatch command to run themselves.
 Users can only see their own jobs.
@@ -117,7 +134,8 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
         """Call when the user refers to jobs without an ID ('my last job', 'yesterday's
         runs', 'the ones that failed'). Lists their recent Sherlock jobs, newest first,
         with state, runtime, CPU/memory efficiency and energy per job. Optional state
-        filter, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY."""
+        filter, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY. 'period' gives the dates covered;
+        name them in the answer, since with a data export they may end before today."""
         return _safe(tools.list_my_jobs, user(), days, state)
 
     @server.tool(annotations=READ_ONLY)
@@ -126,7 +144,9 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
         monthly recap (e.g. for a lab meeting), how much energy or compute their jobs
         used, whether they over-request, or how they compare with other Sherlock users.
         Returns job counts by state, CPU and GPU hours, average efficiency, total
-        energy, energy spent on failed jobs, and percentiles against other users."""
+        energy, energy spent on failed jobs, and percentiles against other users.
+        'period' gives the dates covered; name them in the answer, since with a data
+        export they may end before today (e.g. 'this month' may have no data yet)."""
         return _safe(tools.get_usage_summary, user(), days)
 
     @server.tool(annotations=READ_ONLY)

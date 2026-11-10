@@ -7,3 +7,9 @@ __pycache__/
 # Real Slurm exports contain other people's data. Keep them out of git.
 *.csv
 *_stats.json
+
+# Pipeline job logs
+sacct_pipeline_*.log
+
+# Local MCP config: machine paths and the Sherlock user to answer as
+.mcp.json

@@ -191,12 +191,13 @@ def _build_jobs(rows: list[dict[str, str]]) -> list[Job]:
 
         # Peak memory: the largest MaxRSS over all steps (MaxRSS is per task;
         # for multi-node jobs this underestimates total use. Good enough to start.)
-        rss = [parse_mem_mb(s["MaxRSS"]) for s in steps]
+        # The main row counts too: pipeline.py exports fold the steps into it.
+        rss = [parse_mem_mb(s["MaxRSS"]) for s in [main, *steps]]
         rss = [x for x in rss if x]
         max_rss = max(rss) if rss else None
 
         gpu_util = None
-        for s in steps:
+        for s in [main, *steps]:
             u = parse_tres(s["TRESUsageInAve"]).get("gres/gpuutil")
             if u:
                 gpu_util = max(gpu_util or 0, float(u))
@@ -275,17 +276,24 @@ def _csv_user_rows(path: str, mtime: float, user: str) -> list[dict[str, str]]:
 
 @functools.lru_cache(maxsize=4)
 def csv_data_end(path: str, mtime: float = 0) -> datetime:
-    """Latest Submit time in the export. 'Last 7 days' counts back from here, not
-    from today, so an export from a few weeks ago still has a 'last week'."""
+    """Latest End time in the export. 'Last 7 days' counts back from here, not
+    from today, so an export from a few weeks ago still has a 'last week'.
+    End, not Submit, because pipeline.py picks jobs by when they ended."""
     with open(path, newline="") as fh:
-        col = next(csv.reader([fh.readline()])).index("Submit")
+        col = next(csv.reader([fh.readline()])).index("End")
         latest = ""
         for line in fh:
             # A plain split is fast; fall back to the csv parser when an earlier
             # column has a quoted comma (e.g. Partition "serc,owners").
             value = line.split(",", col + 1)[col] if '"' not in line else next(csv.reader([line]))[col]
-            latest = max(latest, value)
+            if value[:1].isdigit():                       # skip "Unknown" (still running)
+                latest = max(latest, value)
     return datetime.fromisoformat(_csv_time(latest))
+
+
+def in_period(job: Job, cutoff: str) -> bool:
+    """Job ended at or after cutoff. Jobs with no end time yet count as current."""
+    return not job.end[:1].isdigit() or job.end >= cutoff
 
 
 def _csv_fetch_job(path: str, job_id: str) -> Job | None:
@@ -298,7 +306,7 @@ def _csv_fetch_job(path: str, job_id: str) -> Job | None:
 def _csv_fetch_user_jobs(path: str, user: str, days: int) -> list[Job]:
     mtime = os.path.getmtime(path)
     cutoff = (csv_data_end(path, mtime) - timedelta(days=days)).isoformat()
-    return [j for j in csv_jobs(_csv_user_rows(path, mtime, user)) if j.submit >= cutoff]
+    return [j for j in csv_jobs(_csv_user_rows(path, mtime, user)) if in_period(j, cutoff)]
 
 
 # ----------------------------------------------------------------- public API
@@ -316,10 +324,28 @@ def fetch_job(job_id: str) -> Job | None:
     return next((j for j in jobs if j.job_id == str(job_id)), None)
 
 
-def fetch_user_jobs(user: str, days: int = 7) -> list[Job]:
+def _clamp_days(days: int) -> int:
+    return max(1, min(int(days), 365 if csv_path() else 90))
+
+
+def date_window(days: int) -> dict:
+    """The dates fetch_user_jobs(user, days) covers, so answers can name them.
+    With a CSV export the window ends at the export's newest job, not today:
+    'this month' asked in November may really mean the last weeks of the export."""
+    days = _clamp_days(days)
     if csv_path():
-        return _csv_fetch_user_jobs(csv_path(), user, max(1, min(int(days), 365)))
-    days = max(1, min(int(days), 90))
+        end = csv_data_end(csv_path(), os.path.getmtime(csv_path()))
+        basis = "newest job in the data export (not today)"
+    else:
+        end, basis = datetime.now(), "now"
+    return {"from": (end - timedelta(days=days)).date().isoformat(),
+            "to": end.date().isoformat(), "days": days, "counts_back_from": basis}
+
+
+def fetch_user_jobs(user: str, days: int = 7) -> list[Job]:
+    days = _clamp_days(days)
+    if csv_path():
+        return _csv_fetch_user_jobs(csv_path(), user, days)
     jobs = _build_jobs(_rows(_run_sacct(["-u", user, "-S", f"now-{days}days"])))
     return [j for j in jobs if j.user == user]   # fake mode returns everyone; filter here too
 
