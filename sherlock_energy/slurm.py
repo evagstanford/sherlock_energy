@@ -49,8 +49,9 @@ def current_user() -> str:
     USER (which getpass.getuser() reads first) to pass the own-jobs check.
     Fake mode and CSV mode may override it: fake mode only shows sample data,
     and whoever has the CSV file can already read every row in it.
-    Remote MCP server / web tool: TODO, take the SUNet ID from the verified
-    Stanford SSO token instead. Never trust a username the AI or user types.
+    Remote MCP server: NOT used. With sign-in on, mcp_server.signed_in_user()
+    takes the SUNet ID from the verified access token instead (see auth/).
+    Never trust a username the AI or user types.
     """
     if fake_mode() or csv_path():
         return os.environ.get("SHERLOCK_ENERGY_USER") or getpass.getuser()

@@ -1,0 +1,12 @@
+# Keep the image small, and never ship job data or keys.
+.git
+tests
+examples
+build
+*.egg-info
+__pycache__
+.pytest_cache
+*.csv
+*_stats.json
+*.pem
+.env*

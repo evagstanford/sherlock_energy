@@ -25,7 +25,8 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
 | `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
-| `tests/` | 50 tests; start of your test matrix. |
+| `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
+| `tests/` | 80 tests (30 for sign-in, in `test_auth.py`); start of your test matrix. |
 | `examples/` | A messy and a clean sbatch script. |
 
 ## Try it (anywhere, with sample data)
@@ -106,8 +107,17 @@ MCP tools: `review_job_script`, `check_job`, `list_my_jobs`, `summarize_my_usage
 They're named after steps in normal Slurm work, not after energy, and every result includes energy,
 so the AI reaches for them during ordinary work and energy comes up without anyone asking.
 
-Remote (HTTP): `python -m sherlock_energy.mcp_server --http --port 8000`.
-**Do not expose this publicly until Stanford SSO is wired in** (see TODO 1).
+Local HTTP, no sign-in: `python -m sherlock_energy.mcp_server --http --port 8000` (localhost only;
+it refuses any other `--host` unless sign-in is configured).
+
+## Remote server with Stanford sign-in (Google Cloud Run)
+
+Users add the server's URL in their AI app, sign in with their Stanford Google account, and
+every tool answers only for their SUNet ID (taken from the verified token, never from the AI).
+How it works and why: `sherlock_energy/auth/__init__.py` and the top of `auth/provider.py`.
+
+**Deploying:** step-by-step instructions for a fresh Google Cloud project are in [`DEPLOY.md`](DEPLOY.md)
+(the `Dockerfile` here is what Cloud Run builds). All settings: `sherlock_energy/auth/config.py`.
 
 ## Job-end summary (Slurm epilog)
 
@@ -119,7 +129,11 @@ How the output file is found and which user runs it depends on Sherlock's setup;
 
 ## TODO before real use
 
-1. **Identity for remote use.** `slurm.current_user()` must take the SUNet ID from the verified SSO token. Never from text the AI or user provides.
+1. **Identity for remote use.** Built (`auth/`). Open items:
+   - **Confirm with University IT** that every stanford.edu Google account's primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email; a functional or sponsored account whose address happened to equal someone's SUNet ID would see their jobs. Safer long-term: Stanford's own OIDC login (which returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup on the Google account ID.
+   - **Rate limits**: `/register`, `/authorize` and `/token` are public. Put Cloud Armor (or a per-IP limit) in front, and keep `--max-instances` set.
+   - **Sign-out delay**: access tokens are checked by signature only, so they work for up to 15 min after sign-out or a detected stolen token, and someone who leaves Stanford keeps access until their 30-day sign-in expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
+   - **Data source**: Cloud Run can't run `sacct`. Decide with SRCC how job data reaches the server, and filter by the signed-in user inside the query.
 2. **Energy model.** Replace `energy.POWER` (and the formula if needed) with the previous intern's method and Sherlock's real CPU/GPU power figures and PUE.
 3. **Ask SRCC:** Is `ConsumedEnergy` recorded (which plugin: RAPL or IPMI)? Is GPU utilization (`gres/gpuutil`) recorded? Can the epilog append to job output?
 4. **Partitions.** Check `fetch_partitions()` against real `sinfo` output; the sample limits are examples only.

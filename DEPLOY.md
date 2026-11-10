@@ -1,0 +1,306 @@
+# Deploying to a fresh Google Cloud project
+
+This puts the MCP server on **Cloud Run**. Users sign in with their Stanford Google
+account, and each tool answers only for that user's SUNet ID. It also sets up:
+
+- **Firestore** to hold sign-in state
+- **Secret Manager** to hold the keys
+- **Google Auth Platform** to provide the Google sign-in
+
+Time: about 45 minutes the first time. Cost at small scale: within the free tiers or close
+to it (Cloud Run scales to zero when idle).
+
+The first deploy runs on **sample data** (`SHERLOCK_ENERGY_FAKE=1`). That lets you test
+sign-in end to end before any real job data is involved. Real data needs a decision with
+SRCC first (see "Before real users").
+
+---
+
+## 0. Before you start
+
+- **Install the gcloud CLI:** <https://cloud.google.com/sdk/docs/install>. Then run:
+  ```bash
+  gcloud auth login            # with your @stanford.edu account
+  ```
+- **Get a project inside Stanford's Google Cloud organization if you can.** Ask University
+  IT how Stanford projects and billing are set up. Being in the organization lets you mark the
+  sign-in as **Internal**: Google itself then refuses non-Stanford accounts before the server
+  even checks. A personal project works too, but must use **External** (see step 6).
+- **You need the Owner role on the project**, or someone who has it.
+
+Run everything below from the `sherlock_energy/` folder, the one with `Dockerfile` in it.
+**Using Cloud Shell?** It can't see your laptop's files. Zip the folder, upload it with
+Cloud Shell's **⋮ → Upload**, then run `unzip -o sherlock_energy.zip && cd sherlock_energy`.
+Deploying from any other folder uploads that folder and builds whatever is in it.
+
+## 1. Settings
+
+Set these once per terminal session. Every later command uses them.
+
+```bash
+export PROJECT_ID=sherlock-energy-mcp        # must be globally unique; pick your own
+export REGION=us-west1                       # Oregon, closest to Stanford
+export SERVICE=sherlock-energy
+export SA_NAME=sherlock-energy-run
+```
+
+## 2. Project and APIs
+
+Skip `projects create` if someone already made the project for you.
+
+```bash
+gcloud projects create "$PROJECT_ID"
+gcloud config set project "$PROJECT_ID"
+gcloud billing projects link "$PROJECT_ID" --billing-account=<BILLING_ACCOUNT_ID>
+#   find the ID with: gcloud billing accounts list
+
+gcloud services enable run.googleapis.com cloudbuild.googleapis.com \
+  artifactregistry.googleapis.com firestore.googleapis.com secretmanager.googleapis.com
+
+export PROJECT_NUMBER=$(gcloud projects describe "$PROJECT_ID" --format='value(projectNumber)')
+export SA="$SA_NAME@$PROJECT_ID.iam.gserviceaccount.com"
+# The service's address. Cloud Run's predictable URL format, so it's known before deploying:
+export BASE_URL="https://$SERVICE-$PROJECT_NUMBER.$REGION.run.app"
+echo "$BASE_URL"
+```
+
+## 3. Service account for the server
+
+The server runs as its own account. That account can read and write Firestore and read its
+two secrets, nothing else.
+
+```bash
+gcloud iam service-accounts create "$SA_NAME" --display-name="Sherlock Energy MCP server"
+gcloud projects add-iam-policy-binding "$PROJECT_ID" \
+  --member="serviceAccount:$SA" --role=roles/datastore.user
+```
+
+## 4. Firestore (sign-in state)
+
+```bash
+gcloud firestore databases create --location="$REGION" --type=firestore-native
+# Auto-delete expired items. Expiry is also checked on every read, so this only cleans up.
+gcloud firestore fields ttls update expires_at --collection-group=oauth --enable-ttl
+```
+
+## 5. Signing key (signs the server's access tokens)
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt \
+  | gcloud secrets create sherlock-auth-signing-key --data-file=-
+gcloud secrets add-iam-policy-binding sherlock-auth-signing-key \
+  --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor
+```
+
+The key goes straight into Secret Manager and never touches your disk.
+
+## 6. Google sign-in (Cloud Console; there's no gcloud command for this)
+
+Open <https://console.cloud.google.com/auth/overview?project=$PROJECT_ID>. Use your real
+project ID in the URL. If it asks, click **Get started**. Then:
+
+1. **Branding**:
+   - App name: `Sherlock Energy`. Users see this on Google's sign-in screen.
+   - Support email: yours, or a group's.
+2. **Audience**:
+   - Choose **Internal** if the project is in Stanford's organization.
+   - Otherwise choose **External**, and click **Publish app** to move it from "Testing" to
+     "In production". Testing allows only 100 listed users, and their sign-ins expire after
+     7 days. With only basic sign-in scopes, publishing needs no Google review.
+3. **Data access**: add nothing. The server asks only for `openid` and `email`.
+4. **Clients** → **Create client**:
+   - Application type: **Web application**
+   - Name: `sherlock-energy-cloud-run`
+   - **Authorized redirect URIs**: the output of `echo "$BASE_URL/oauth/google/callback"`
+   - Click **Create**. Copy the **Client ID** and **Client secret**.
+
+Store them:
+
+Each `read` prompts you to paste a value, so you don't edit any command. The secret isn't
+shown on screen.
+
+```bash
+read -rp  "Google client ID: " GOOGLE_CLIENT_ID; export GOOGLE_CLIENT_ID
+read -rsp "Google client secret: " GSECRET; echo
+printf '%s' "$GSECRET" | gcloud secrets create sherlock-auth-google-secret --data-file=-
+unset GSECRET
+# Check: the ID ends in .apps.googleusercontent.com and the secret starts with GOCSPX-
+echo "$GOOGLE_CLIENT_ID"
+gcloud secrets versions access latest --secret=sherlock-auth-google-secret | head -c 7; echo
+gcloud secrets add-iam-policy-binding sherlock-auth-google-secret \
+  --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor
+```
+
+## 7. Deploy
+
+```bash
+ls Dockerfile || echo "STOP: cd into the sherlock_energy folder first"
+gcloud run deploy "$SERVICE" --source . --region "$REGION" \
+  --service-account "$SA" \
+  --allow-unauthenticated \
+  --min-instances 0 --max-instances 10 --memory 512Mi \
+  --set-env-vars "SHERLOCK_AUTH_BASE_URL=$BASE_URL,SHERLOCK_AUTH_GOOGLE_CLIENT_ID=$GOOGLE_CLIENT_ID,SHERLOCK_ENERGY_FAKE=1" \
+  --set-secrets "SHERLOCK_AUTH_SIGNING_KEY=sherlock-auth-signing-key:latest,SHERLOCK_AUTH_GOOGLE_CLIENT_SECRET=sherlock-auth-google-secret:latest"
+```
+
+- **`--allow-unauthenticated`** is correct here. Cloud Run's own access check would need a
+  Google Cloud identity, which Claude doesn't have, so the sign-in happens inside the server.
+  If this flag fails with a "domain restricted sharing" or "permitted customer" error, see
+  Troubleshooting.
+- **The first build** takes a few minutes. Answer **Y** if asked to create an Artifact
+  Registry repository.
+
+Check that the address Cloud Run reports matches `$BASE_URL`:
+
+```bash
+echo "$BASE_URL"
+gcloud run services describe "$SERVICE" --region "$REGION" --format='yaml(metadata.annotations,status.url)' \
+  | grep run.app
+```
+
+If `$BASE_URL` isn't one of the listed `run.app` addresses, set `BASE_URL` to one that is.
+Then redo step 6's redirect URI with it, and re-run step 7.
+
+## 8. Check it
+
+```bash
+curl -s "$BASE_URL/health"                                     # ok
+curl -s -o /dev/null -w '%{http_code}\n' -X POST "$BASE_URL/mcp"  # 401: sign-in required
+curl -s "$BASE_URL/.well-known/oauth-protected-resource/mcp"   # names $BASE_URL as the sign-in server
+```
+
+## 9. Connect Claude and sign in
+
+1. **claude.ai or Claude Desktop**: Settings → **Connectors** → **Add custom connector**.
+   - URL: `$BASE_URL/mcp`
+   - Leave the OAuth fields empty: Claude registers itself automatically.
+   - On Team and Enterprise plans, an owner may need to add the connector.
+2. Click **Connect**. You should see:
+   - this server's page "An app calling itself Claude wants to read your Sherlock jobs",
+     showing `https://claude.ai/api/mcp/auth_callback`. Click **Allow**.
+   - Google's account picker. Choose your @stanford.edu account.
+   - then a return to Claude, connected.
+3. Test that it knows who you are:
+   - Ask *"What partitions does Sherlock have?"*. You should get the sample partition list.
+   - Ask *"Check Sherlock job 4417"*. You should get **"No job 4417 found for user
+     <your SUNet ID>"**. That job belongs to the sample user `jdoe`, so this answer proves the
+     server used your signed-in identity.
+4. **Claude Code** (optional):
+   ```bash
+   claude mcp add --transport http sherlock-energy "$BASE_URL/mcp"
+   ```
+   Then run `/mcp` inside Claude Code and choose **Authenticate**.
+
+Watch it happen:
+
+```bash
+gcloud run services logs read "$SERVICE" --region "$REGION" --limit 50
+# look for: "sign-in ok user=<sunetid> client=..."
+```
+
+Firestore → `oauth` collection in the console should now hold a `client:…`, a
+`session:…` and an `rt:…` document.
+
+---
+
+## Day-to-day operations
+
+**Deploy a code change:** re-run the step 7 command. Settings and secrets are kept.
+
+**Change a setting** without rebuilding:
+
+```bash
+gcloud run services update "$SERVICE" --region "$REGION" --update-env-vars SHERLOCK_AUTH_ACCESS_TTL=600
+```
+
+All settings are listed in `sherlock_energy/auth/config.py`.
+
+**Allow another AI app:** add its exact OAuth callback URL. The `^@^` switches the list
+separator to `@`, so the commas stay inside the value:
+
+```bash
+gcloud run services update "$SERVICE" --region "$REGION" \
+  --update-env-vars "^@^SHERLOCK_AUTH_REDIRECT_URIS=https://claude.ai/api/mcp/auth_callback,https://claude.com/api/mcp/auth_callback,<new URL>"
+```
+
+**Rotate the signing key** (yearly, or if it might have leaked). Old tokens keep working
+during the overlap:
+
+```bash
+gcloud secrets versions access latest --secret=sherlock-auth-signing-key \
+  | gcloud secrets create sherlock-auth-old-signing-keys --data-file=- 2>/dev/null \
+  || gcloud secrets versions access latest --secret=sherlock-auth-signing-key \
+     | gcloud secrets versions add sherlock-auth-old-signing-keys --data-file=-
+gcloud secrets add-iam-policy-binding sherlock-auth-old-signing-keys \
+  --member="serviceAccount:$SA" --role=roles/secretmanager.secretAccessor
+openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt \
+  | gcloud secrets versions add sherlock-auth-signing-key --data-file=-
+gcloud run services update "$SERVICE" --region "$REGION" \
+  --update-secrets SHERLOCK_AUTH_OLD_SIGNING_KEYS=sherlock-auth-old-signing-keys:latest
+# 15+ minutes later, once every old access token has expired:
+gcloud run services update "$SERVICE" --region "$REGION" --remove-secrets SHERLOCK_AUTH_OLD_SIGNING_KEYS
+```
+
+**Sign everyone out:**
+
+1. Delete the `oauth` collection in the Firestore console. This removes sessions and refresh
+   tokens.
+2. Replace the signing key, without keeping the old one. Existing access tokens then stop
+   working at once:
+
+```bash
+openssl ecparam -name prime256v1 -genkey -noout | openssl pkcs8 -topk8 -nocrypt \
+  | gcloud secrets versions add sherlock-auth-signing-key --data-file=-
+gcloud run services update "$SERVICE" --region "$REGION" --update-labels "rotated=$(date +%s)"  # restart on the new key
+```
+
+**Sign one person out:** delete their `session:…` document. Find it with
+`sign-in ok user=<sunetid>` in the logs. Their current access token keeps working for up to
+15 minutes.
+
+**Delete everything:** `gcloud projects delete "$PROJECT_ID"`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `--allow-unauthenticated` fails: "domain restricted sharing", "users do not belong to a permitted customer" | Stanford's organization may block public `allUsers` access. Replace the flag with `--no-invoker-iam-check`, which Google recommends for this case. If that is also blocked by `run.managed.requireInvokerIam`, ask the organization's cloud admins for an exception for this service. Explain that sign-in is enforced inside the app. |
+| Build log shows Go, Node or another language, or "Sorry your project couldn't be built" | You deployed from the wrong folder: no Dockerfile was found, so Google's automatic build tools tried to build whatever was there. `cd` into `sherlock_energy/` (check with `ls Dockerfile`) and redeploy. Delete the wrongly uploaded source from the `run-sources-…` bucket if it held anything sensitive. |
+| Build fails with `PERMISSION_DENIED` during `--source` deploy | New projects don't give the build account roles automatically. Run `gcloud projects add-iam-policy-binding "$PROJECT_ID" --member="serviceAccount:$PROJECT_NUMBER-compute@developer.gserviceaccount.com" --role=roles/run.builder`, wait 2 minutes, and retry. Just after enabling APIs, simply retrying can be enough. |
+| Container fails to start | Run `gcloud run services logs read "$SERVICE" --region "$REGION"`. "SHERLOCK_AUTH_… is not set" means a missing variable or secret. "must be https" means a typo in `BASE_URL`. |
+| 404 on `/healthz` | Cloud Run reserves some paths ending in `z`. The check is `/health`. If `/mcp` returns 401, the server is fine. |
+| 404 on `/mcp` too | `$BASE_URL` isn't your service's address (or is empty in a new Cloud Shell tab). Compare it with the URL `gcloud run deploy` printed. |
+| "Can't sign you in: Google sign-in failed" after choosing your account | Google refused the server's client secret. Check it with `gcloud secrets versions access latest --secret=sherlock-auth-google-secret \| head -c 7`, which should print `GOCSPX-`. If it doesn't, store the right one with `gcloud secrets versions add` (the step 6 prompt method). Then restart: `gcloud run services update "$SERVICE" --region "$REGION" --update-labels "restarted=$(date +%s)"`. Logs show Google's exact reason as "token exchange failed". |
+| Google says `redirect_uri_mismatch` | The redirect URI in step 6 must be exactly `$BASE_URL/oauth/google/callback`: same host, no trailing slash. |
+| Google says `org_internal` | The app is Internal and the account isn't a Stanford account. That's working as intended. |
+| Server says "Please sign in with your @stanford.edu account" | A personal Gmail account was chosen in Google's picker. |
+| Server says "doesn't look like a SUNet ID address" | The Google account's primary address isn't `sunetid@stanford.edu`, for example an alias or a functional account. See "Before real users". |
+| Claude: `invalid_redirect_uri` when connecting | The error names Claude's callback URL. Add it with "Allow another AI app" above. |
+| "Sign-in link expired" | The consent page and Google sign-in must finish within 10 minutes. Start again from Claude. |
+| Users get signed out often | Check the logs for "reuse; ended session". That means a refresh token was used twice more than 30 s apart. |
+
+---
+
+## Before real users
+
+1. **Job data.** Cloud Run can't run `sacct`. Agree with SRCC how job data reaches the
+   server, and make every query filter by the signed-in user. Then remove
+   `SHERLOCK_ENERGY_FAKE=1`. CSV mode (`SHERLOCK_ENERGY_CSV`) reads a local file, so on Cloud
+   Run it would need a mounted Cloud Storage volume, and that file holds every user's jobs.
+   Treat it accordingly.
+2. **Identity rule.** Confirm with University IT that every stanford.edu Google account's
+   primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email
+   address.
+3. **Rate limits.** `/register`, `/authorize` and `/token` are public.
+   - `--max-instances` caps cost.
+   - For real protection, put Cloud Armor in front. That needs an external HTTPS load
+     balancer with a serverless network endpoint group (NEG) for the service.
+4. **Data classification.** Check the data's risk level against Stanford's rules for Google
+   Cloud. Some job metadata may be more sensitive than it looks, such as job names and paths.
+5. **Custom domain** (optional), e.g. `sherlock-energy.stanford.edu` through University IT.
+   If you add one:
+   - set `SHERLOCK_AUTH_BASE_URL` to it
+   - add `<domain>/oauth/google/callback` to the Google client
+   - users reconnect with the new URL
