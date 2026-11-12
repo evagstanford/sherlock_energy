@@ -17,7 +17,7 @@ import json
 import math
 import os
 
-from . import checks, energy, sample_data, slurm
+from . import checks, energy, nodes, sample_data, slurm
 
 # When is something worth mentioning? Tune these with real data.
 LOW_EFFICIENCY = 0.5          # below 50% of what was requested
@@ -60,11 +60,22 @@ def _sbatch_time(minutes: float) -> str:
 
 
 def job_energy_kwh(job: slurm.Job) -> dict:
-    """Measured energy if Sherlock records it, otherwise an estimate."""
+    """Measured energy if Sherlock records it, otherwise an estimate.
+
+    Sherlock's measurement is the whole node's power (IPMI/DCMI), so it's
+    pro-rated to the job's share of its node(s); see nodes.py."""
     if job.measured_energy_j:
-        kwh = round(job.measured_energy_j / 3.6e6, 3)
+        node_kwh = job.measured_energy_j / 3.6e6
+        s = nodes.job_share(job.node_list, job.ncpus, job.ngpus)
+        if s is None:
+            kwh = round(node_kwh, 3)
+            return {"total_kwh": kwh, "co2_kg": round(kwh * energy.POWER["carbon_kg_per_kwh"], 3),
+                    "method": "measured by Slurm (ConsumedEnergy), whole node: not pro-rated "
+                              "(node not in node table), so too high if the node was shared"}
+        kwh = round(node_kwh * s["share"], 3)
         return {"total_kwh": kwh, "co2_kg": round(kwh * energy.POWER["carbon_kg_per_kwh"], 3),
-                "method": "measured by Slurm (ConsumedEnergy)"}
+                "node_measured_kwh": round(node_kwh, 3), "share_of_node": s["share"],
+                "method": "measured by Slurm (ConsumedEnergy), pro-rated to the job's share of its node(s)"}
     return energy.estimate_kwh(
         hours=(job.elapsed_min or 0) / 60,
         ncpus=job.ncpus,

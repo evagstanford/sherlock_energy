@@ -26,7 +26,7 @@ SACCT_FIELDS = [
     "JobID", "JobName", "User", "Partition", "State", "ExitCode",
     "Submit", "Start", "End", "Elapsed", "Timelimit",
     "NNodes", "NCPUS", "ReqMem", "MaxRSS", "TotalCPU",
-    "AllocTRES", "ConsumedEnergyRaw", "TRESUsageInAve",
+    "AllocTRES", "ConsumedEnergyRaw", "TRESUsageInAve", "NodeList",
 ]
 
 JOB_ID_RE = re.compile(r"^\d+(_\d+)?$")  # plain job or array task, e.g. 4417 or 4417_3
@@ -135,6 +135,7 @@ class Job:
     gpu_model: str | None
     gpu_util_pct: float | None        # None = Sherlock doesn't record it (ask SRCC)
     measured_energy_j: float | None   # None/0 = energy accounting not enabled
+    node_list: str = ""               # e.g. "sh03-01n[01-04]"; for pro-rating measured energy
     steps: list[str] = field(default_factory=list)
 
     # Derived numbers -------------------------------------------------
@@ -215,6 +216,7 @@ def _build_jobs(rows: list[dict[str, str]]) -> list[Job]:
             total_cpu_min=parse_duration_min(main["TotalCPU"]),
             ngpus=ngpus, gpu_model=gpu_model, gpu_util_pct=gpu_util,
             measured_energy_j=energy,
+            node_list=main.get("NodeList", ""),
             steps=[s["JobID"] for s in steps],
         ))
     return jobs

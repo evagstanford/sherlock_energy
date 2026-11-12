@@ -25,6 +25,7 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
 | `sherlock_energy/pipeline.py` | sacct → CSV export → comparison stats. Run on Sherlock via `examples/sacct_pipeline.sbatch`. |
 | `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
+| `sherlock_energy/nodes.py` | Node table (cores, GPUs, GPU model) and each job's share of its node, used to pro-rate measured energy. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
 | `tests/` | 50 tests; start of your test matrix. |
 | `examples/` | A messy and a clean sbatch script. |
@@ -83,8 +84,16 @@ results while it runs. Partition limits still come from the example table in
 `sample_data.py`, since there's no `sinfo` off-cluster.
 
 What the current export (`sacct -X`, March to October 2026, 490 users) can and can't show:
-- **Energy: yes.** 99% of jobs have measured `ConsumedEnergy`. It looks node-level, though:
-  1-core jobs average ~180 W, so small jobs on shared nodes are over-counted.
+- **Energy: yes, but per node.** 99% of jobs have measured `ConsumedEnergy`. Sherlock measures it with
+  `acct_gather_energy/ipmi` (`Node=DCMI`): the whole node's input power, given in full to every job on
+  the node. 1-core jobs average ~180 W. To pro-rate it, save the node table and point at it:
+  ```bash
+  # on Sherlock (-a includes hidden owner partitions; %f holds GPU_SKU, the GPU model)
+  sinfo -a -N -h -o "%N %c %G %f" | sort -u > ~/sherlock_nodes.txt
+  export SHERLOCK_ENERGY_NODES=~/Downloads/sherlock_nodes.txt     # on your laptop, next to the CSV
+  ```
+  Each job then gets `share = w_gpu × GPU share + (1 − w_gpu) × core share` of the measured value
+  (formula and GPU watts in `nodes.py`). Jobs on nodes missing from the table keep the whole-node value.
 - **CPU and memory efficiency: no.** `TotalCPU` and `MaxRSS` live on job steps, which `-X` drops.
   Exports from `pipeline.py` (below) include them.
 - **GPU model and utilization: no.** Only the GPU count is in `AllocTRES`.
