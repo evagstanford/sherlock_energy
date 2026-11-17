@@ -27,6 +27,9 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
 | `sherlock_energy/server_data.py` | Splits an export into one CSV per user + `meta.json`: the folder the Cloud Run server reads. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
+| `sherlock_energy/ratelimit.py` | Per-IP limits on the public sign-in endpoints of the remote server. |
+| `sherlock_energy/audit.py` | One structured log line per tool call (no script text). |
+| `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project. |
 | `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
 | `tests/` | 80 tests (30 for sign-in, in `test_auth.py`); start of your test matrix. |
 | `examples/` | A messy and a clean sbatch script. |
@@ -133,7 +136,7 @@ SHERLOCK_ENERGY_DATA_DIR=~/Downloads/server_data SHERLOCK_ENERGY_USER=<username>
 ```
 
 ```bash
-sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy examples/sacct_pipeline.sbatch
+sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy,GCS_PROJECT=PROJECT_ID examples/sacct_pipeline.sbatch
 ```
 
 ## On Sherlock (real data)
@@ -177,7 +180,7 @@ How the output file is found and which user runs it depends on Sherlock's setup;
 
 1. **Identity for remote use.** Built (`auth/`). Open items:
    - **Confirm with University IT** that every stanford.edu Google account's primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email; a functional or sponsored account whose address happened to equal someone's SUNet ID would see their jobs. Safer long-term: Stanford's own OIDC login (which returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup on the Google account ID.
-   - **Rate limits**: `/register`, `/authorize` and `/token` are public. Put Cloud Armor (or a per-IP limit) in front, and keep `--max-instances` set.
+   - **Rate limits**: built for the public sign-in endpoints (`ratelimit.py`, per IP, per instance). Cloud Armor in front is still the stronger, shared limit; keep `--max-instances` set.
    - **Sign-out delay**: access tokens are checked by signature only, so they work for up to 15 min after sign-out or a detected stolen token, and someone who leaves Stanford keeps access until their 30-day sign-in expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
    - **Data source**: built (nightly export → Cloud Storage → `SHERLOCK_ENERGY_DATA_DIR`, DEPLOY.md step 10). Confirm with SRCC that the export may leave Sherlock.
 2. **Energy model.** Replace `energy.POWER` (and the formula if needed) with the previous intern's method and Sherlock's real CPU/GPU power figures and PUE.
@@ -186,7 +189,7 @@ How the output file is found and which user runs it depends on Sherlock's setup;
 5. **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are guesses. Tune them with real job data.
 6. **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
 7. **Cluster comparison data.** Ask SRCC for an anonymized percentile file (format in `tools.py`, sample in `sample_data.CLUSTER_STATS`) and point `SHERLOCK_ENERGY_STATS` at it. Without it, the comparison says it's unavailable.
-8. **Logging.** For impact measurement, log each tool call (user, tool, job ID, findings) — decide retention for pasted scripts.
+8. **Logging.** Built (`audit.py`): one JSON line per tool call (user, tool, job ID, finding codes, energy). Pasted scripts are never logged, only their length and a short hash. Retention = the Cloud Logging bucket (30 days by default).
 
 ## Adding a rule to the error catalog
 

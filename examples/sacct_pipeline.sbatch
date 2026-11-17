@@ -8,10 +8,11 @@
 # Submit from the repo root. To run it every night, see examples/sacct_pipeline.scrontab.
 #
 # Upload to Google Cloud Storage for the GCP-hosted server:
-#   sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy examples/sacct_pipeline.sbatch
+#   sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy,GCS_PROJECT=PROJECT_ID examples/sacct_pipeline.sbatch
 #   GCS_DEST        where to copy; unset = no upload
 #                   $GCS_DEST/current/  <- server/ folder, mirrored (Cloud Run mounts this)
 #                   $GCS_DEST/sacct_latest_stats.json and the dated stats file
+#   GCS_PROJECT     the bucket's Google Cloud project ID (required with GCS_DEST)
 #   GCS_KEY_FILE    service-account key (chmod 600) that can only write to that bucket;
 #                   unset = whatever account `gcloud auth list` shows as active
 #   GCS_UPLOAD_CSV  1 = also copy the full CSV. Off by default; the per-user files in
@@ -39,7 +40,11 @@ if [[ -n "${GCS_DEST:-}" ]]; then
     ml system google-cloud-sdk/448.0.0
     # Don't inherit the submitter's gcloud project/quota project (e.g. sdss-it-ops):
     # the service account has no rights there. LEGACY = bill the bucket's own project.
-    export CLOUDSDK_CORE_PROJECT=${GCS_PROJECT:-sdss-energy-mcp}
+    if [[ -z "${GCS_PROJECT:-}" ]]; then
+        echo "GCS_DEST is set but GCS_PROJECT isn't: set it to the bucket's Google Cloud project ID" >&2
+        exit 2
+    fi
+    export CLOUDSDK_CORE_PROJECT=$GCS_PROJECT
     export CLOUDSDK_BILLING_QUOTA_PROJECT=LEGACY
     if [[ -n "${GCS_KEY_FILE:-}" ]]; then
         export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$GCS_KEY_FILE

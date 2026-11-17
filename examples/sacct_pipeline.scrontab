@@ -1,6 +1,6 @@
 # Nightly refresh of the server's data, with Slurm's cron (scrontab).
 # Install on a Sherlock login node:
-#   1. Replace REPO, BUCKET and KEY below.
+#   1. Replace REPO, BUCKET, PROJECT_ID and KEY below.
 #   2. scrontab -e    and paste these lines (or: scrontab examples/sacct_pipeline.scrontab
 #      if you have no other scrontab entries; it REPLACES your existing ones).
 #   3. scrontab -l    to check; squeue -u $USER shows it waiting for its next run.
@@ -13,4 +13,4 @@
 #SCRON --mem=8G
 #SCRON --chdir=REPO
 #SCRON --output=REPO/sacct_pipeline_cron_%j.log
-30 3 * * * GCS_DEST=gs://BUCKET/sherlock_energy GCS_KEY_FILE=KEY bash examples/sacct_pipeline.sbatch
+30 3 * * * GCS_DEST=gs://BUCKET/sherlock_energy GCS_PROJECT=PROJECT_ID GCS_KEY_FILE=KEY bash examples/sacct_pipeline.sbatch

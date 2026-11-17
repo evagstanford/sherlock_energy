@@ -33,13 +33,14 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import time
 from typing import Callable
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
-from . import tools
+from . import audit, tools
 from .slurm import current_user
 
 INSTRUCTIONS = """\
@@ -101,6 +102,14 @@ def _safe(fn, *args, **kwargs) -> dict:
         return {"error": str(e)}
 
 
+def _audited(tool: str, user: str | None, log_args: dict, fn, *args) -> dict:
+    """Run a tool and write one audit line (see audit.py). Never logs script text."""
+    started = time.monotonic()
+    result = _safe(fn, *args)
+    audit.tool_call(tool, user, log_args, result, started)
+    return result
+
+
 def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
     """The MCP server. With auth_provider/auth_settings (see auth.build_auth),
     every request needs a Stanford sign-in and tools answer for that user only."""
@@ -119,7 +128,10 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
         estimated energy (kWh) and CO2, totalled over all tasks for array jobs.
         Pass the full script text. Give expected_runtime_hours if the user knows
         roughly how long it runs; otherwise the time limit is used as an upper bound."""
-        return _safe(tools.review_job_script, script, expected_runtime_hours)
+        who = user() if auth_provider is not None else None   # script review needs no identity
+        return _audited("review_job_script", who,
+                        {**audit.script_fingerprint(script), "expected_runtime_hours": expected_runtime_hours},
+                        tools.review_job_script, script, expected_runtime_hours)
 
     @server.tool(annotations=READ_ONLY)
     def check_job(job_id: str) -> dict:
@@ -127,7 +139,8 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
         (out of memory, timeout), was slow, or how it went. Returns requested vs. used
         CPUs, memory, GPUs and time, the final state, efficiency, energy used, and
         right-sized #SBATCH lines for the next run with reasons and estimated saving."""
-        return _safe(tools.check_job, job_id, user())
+        u = user()
+        return _audited("check_job", u, {"job_id": str(job_id)[:40]}, tools.check_job, job_id, u)
 
     @server.tool(annotations=READ_ONLY)
     def list_my_jobs(days: int = 7, state: str | None = None) -> dict:
@@ -136,7 +149,8 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
         with state, runtime, CPU/memory efficiency and energy per job. Optional state
         filter, e.g. FAILED, TIMEOUT, OUT_OF_MEMORY. 'period' gives the dates covered;
         name them in the answer, since with a data export they may end before today."""
-        return _safe(tools.list_my_jobs, user(), days, state)
+        u = user()
+        return _audited("list_my_jobs", u, {"days": days, "state": str(state)[:40] if state else None}, tools.list_my_jobs, u, days, state)
 
     @server.tool(annotations=READ_ONLY)
     def summarize_my_usage(days: int = 30) -> dict:
@@ -147,14 +161,15 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
         energy, energy spent on failed jobs, and percentiles against other users.
         'period' gives the dates covered; name them in the answer, since with a data
         export they may end before today (e.g. 'this month' may have no data yet)."""
-        return _safe(tools.get_usage_summary, user(), days)
+        u = user()
+        return _audited("summarize_my_usage", u, {"days": days}, tools.get_usage_summary, u, days)
 
     @server.tool(annotations=READ_ONLY)
     def describe_partitions() -> dict:
         """Call when choosing or checking a partition for a job. Lists Sherlock
         partitions and their limits (max time, memory per node, cores per node,
         whether they have GPUs, whether jobs can be preempted)."""
-        return tools.get_partitions()
+        return _audited("describe_partitions", None, {}, tools.get_partitions)
 
     if auth_provider is not None:
         server.custom_route("/oauth/consent", methods=["GET", "POST"])(auth_provider.consent_page)
@@ -260,7 +275,13 @@ def main() -> None:
         server = create_server(auth_provider=provider, auth_settings=settings)
         # Stateless: any Cloud Run instance can answer any request, and each request
         # carries its own token to the tools (see signed_in_user). Don't change.
-        server.run("streamable-http", host=a.host, port=a.port, stateless_http=True)
+        app = server.streamable_http_app(stateless_http=True, host=a.host)
+        from . import ratelimit
+        if ratelimit.enabled():
+            app = ratelimit.RateLimitMiddleware(app)     # public sign-in endpoints only
+        import uvicorn
+        uvicorn.run(app, host=a.host, port=a.port, log_level="info",
+                    proxy_headers=False)   # ratelimit reads X-Forwarded-For itself
     elif a.host in LOOPBACK:
         mcp.run("streamable-http", host=a.host, port=a.port)
     else:

@@ -261,7 +261,7 @@ Check from your laptop: `gcloud storage ls gs://$BUCKET/sherlock_energy/current/
 `meta.json`, `stats.json`, `partitions.json` and `users/`.
 
 **d. Every night:** follow `examples/sacct_pipeline.scrontab` (fill in the repo path,
-bucket and key path, add `GCS_PROJECT=$PROJECT_ID` to the command line, then `scrontab -e`).
+bucket, project ID and key path, then `scrontab -e`).
 
 **e. Point the server at it** and turn off sample data:
 
@@ -293,6 +293,22 @@ Running and pending jobs aren't in it.
 | "No such file ... /data/meta.json" in the logs | The mount is empty: check `gcloud storage ls gs://$BUCKET/sherlock_energy/current/`, and that `only-dir` matches it. |
 | 403 in the pipeline log on upload | The uploader key or `GCS_PROJECT` is wrong. `gcloud storage ls gs://$BUCKET` with the key active should work. |
 | The comparison says "unavailable" | No `stats.json` in `current/`: the job ran with `--no-stats`. |
+
+---
+
+## Check where a deployment stands
+
+`scripts/check_deployment.sh` checks each step above without changing anything:
+
+```bash
+PROJECT_ID=<project> bash scripts/check_deployment.sh      # REGION, SERVICE, BUCKET optional
+```
+
+Audit log of tool calls (one JSON line each; pasted scripts are never logged):
+
+```bash
+gcloud logging read 'resource.labels.service_name="'$SERVICE'" AND jsonPayload.event="tool_call"' --limit 20
+```
 
 ---
 
@@ -386,6 +402,8 @@ gcloud run services update "$SERVICE" --region "$REGION" --update-labels "rotate
    primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email
    address.
 3. **Rate limits.** `/register`, `/authorize` and `/token` are public.
+   - The server limits each IP per instance (`ratelimit.py`); with `--max-instances 10`
+     that bounds the total. Behind a load balancer set `SHERLOCK_RATE_LIMIT_XFF_HOPS=2`.
    - `--max-instances` caps cost.
    - For real protection, put Cloud Armor in front. That needs an external HTTPS load
      balancer with a serverless network endpoint group (NEG) for the service.
