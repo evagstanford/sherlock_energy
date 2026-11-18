@@ -174,6 +174,8 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
     if auth_provider is not None:
         server.custom_route("/oauth/consent", methods=["GET", "POST"])(auth_provider.consent_page)
         server.custom_route("/oauth/google/callback", methods=["GET"])(auth_provider.google_callback)
+        server.custom_route("/cli", methods=["GET", "POST"])(auth_provider.cli_page)
+        server.custom_route("/cli/revoke", methods=["POST"])(auth_provider.cli_revoke)
 
     # Not /healthz: Cloud Run reserves some paths ending in "z" and answers them with its own 404.
     async def health(request):

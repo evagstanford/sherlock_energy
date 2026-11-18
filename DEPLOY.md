@@ -192,6 +192,14 @@ curl -s "$BASE_URL/.well-known/oauth-protected-resource/mcp"   # names $BASE_URL
    ```
    Then run `/mcp` inside Claude Code and choose **Authenticate**.
 
+   This needs a browser on the same machine. **On Sherlock** (or any SSH session), use a
+   personal token instead:
+   - In any browser, open `$BASE_URL/cli` and sign in with Stanford.
+   - Paste the one command it shows into the Sherlock terminal. Done.
+   - The token lasts 30 days (`SHERLOCK_AUTH_CLI_TOKEN_TTL`); getting a new one cancels the
+     old one. The page also shows a `curl .../cli/revoke` command to cancel it.
+   - This is the link to give Sherlock users: `$BASE_URL/cli`.
+
 Watch it happen:
 
 ```bash

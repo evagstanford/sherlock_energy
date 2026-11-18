@@ -459,3 +459,74 @@ def test_config_requires_https():
     with pytest.raises(ValueError):
         AuthConfig(base_url="http://sherlock.example.org", google_client_id="a",
                    google_client_secret="b", signing_key_pem=KEY)
+
+
+# ---------------------------------------------------------------- /cli personal tokens (Sherlock)
+
+async def cli_token(h, c) -> str:
+    """Browser flow on /cli; returns the shk_ token shown on the final page."""
+    r = await c.get("/cli")
+    assert r.status_code == 200
+    csrf = re.search(r'name="csrf" value="([^"]+)"', r.text).group(1)
+    r = await c.post("/cli", data={"csrf": csrf})
+    assert r.status_code == 303 and r.headers["location"].startswith("https://accounts.google.com")
+    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    r = await c.get("/oauth/google/callback", params={"code": "google-code", "state": state})
+    assert r.status_code == 200, r.text
+    assert "claude mcp add --transport http --scope user sherlock-energy " + BASE + "/mcp" in r.text
+    return re.search(r"Bearer (shk_[\w-]+)", r.text).group(1)
+
+
+@run
+async def test_cli_token_works_as_bearer(h, c):
+    tok = await cli_token(h, c)
+    d = tool_result(await call_tool(c, tok, "check_job", {"job_id": "4417"}))
+    assert "error" not in d, d                         # jdoe's own job
+    d = tool_result(await call_tool(c, tok, "check_job", {"job_id": "5001"}))
+    assert "error" in d
+    assert not any(k.startswith("cli:") and tok in k for k in h.store._data)   # stored hashed
+
+
+@run
+async def test_cli_needs_csrf_cookie(h, c):
+    r = await c.get("/cli")
+    csrf = re.search(r'name="csrf" value="([^"]+)"', r.text).group(1)
+    c.cookies.clear()
+    assert (await c.post("/cli", data={"csrf": csrf})).status_code == 403
+    assert h.google.started == []
+
+
+@run
+async def test_cli_new_token_replaces_old(h, c):
+    old = await cli_token(h, c)
+    new = await cli_token(h, c)
+    assert (await call_tool(c, old, "describe_partitions", {})).status_code == 401
+    assert (await call_tool(c, new, "describe_partitions", {})).status_code == 200
+
+
+@run
+async def test_cli_token_expires(h, c):
+    tok = await cli_token(h, c)
+    h.offset += h.cfg.cli_token_ttl + 1
+    assert (await call_tool(c, tok, "describe_partitions", {})).status_code == 401
+
+
+@run
+async def test_cli_revoke(h, c):
+    tok = await cli_token(h, c)
+    r = await c.post("/cli/revoke", headers={"Authorization": f"Bearer {tok}"})
+    assert r.status_code == 200
+    assert (await call_tool(c, tok, "describe_partitions", {})).status_code == 401
+    assert (await c.post("/cli/revoke", headers={"Authorization": f"Bearer {tok}"})).status_code == 404
+
+
+@run
+async def test_cli_rejects_gmail_and_fake_tokens(h, c):
+    h.google.claims.update(email="someone@gmail.com", hd=None)
+    r = await c.get("/cli")
+    csrf = re.search(r'name="csrf" value="([^"]+)"', r.text).group(1)
+    r = await c.post("/cli", data={"csrf": csrf})
+    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    r = await c.get("/oauth/google/callback", params={"code": "g", "state": state})
+    assert r.status_code == 403 and "shk_" not in r.text
+    assert (await call_tool(c, "shk_made-up", "describe_partitions", {})).status_code == 401

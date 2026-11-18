@@ -30,6 +30,9 @@ Optional:
                                  again, default 30 days. Fixed from sign-in, not
                                  extended by refreshing, so someone who leaves
                                  Stanford loses access within this time.
+  SHERLOCK_AUTH_CLI_TOKEN_TTL    seconds a personal token from /cli works, default
+                                 30 days (same reasoning as SESSION_TTL). For Claude
+                                 Code on machines without a browser, e.g. Sherlock.
   SHERLOCK_AUTH_STORE            "firestore" (default on Cloud Run) or "memory"
                                  (one process only: local testing)
   SHERLOCK_AUTH_FIRESTORE_COLLECTION  default "oauth"
@@ -78,6 +81,7 @@ class AuthConfig:
     redirect_uris: tuple[str, ...] = DEFAULT_REDIRECT_URIS
     access_ttl: int = 900
     session_ttl: int = 30 * 24 * 3600
+    cli_token_ttl: int = 30 * 24 * 3600
     code_ttl: int = 300          # our authorization code -> token exchange
     login_ttl: int = 600         # consent page + Google sign-in must finish in this time
     store: str = "firestore"
@@ -121,6 +125,7 @@ class AuthConfig:
             if uris else DEFAULT_REDIRECT_URIS,
             access_ttl=int(_env("SHERLOCK_AUTH_ACCESS_TTL") or 900),
             session_ttl=int(_env("SHERLOCK_AUTH_SESSION_TTL") or 30 * 24 * 3600),
+            cli_token_ttl=int(_env("SHERLOCK_AUTH_CLI_TOKEN_TTL") or 30 * 24 * 3600),
             store=(_env("SHERLOCK_AUTH_STORE") or "firestore").strip().lower(),
             firestore_collection=(_env("SHERLOCK_AUTH_FIRESTORE_COLLECTION") or "oauth").strip(),
         )

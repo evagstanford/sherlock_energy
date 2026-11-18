@@ -24,7 +24,14 @@
 #SBATCH --output=sacct_pipeline_%j.log
 
 set -euo pipefail
-REPO=${SLURM_SUBMIT_DIR:-$PWD}
+# The repo is the job's working directory: the submit dir for sbatch, --chdir for scrontab.
+# (Not SLURM_SUBMIT_DIR: under scrontab that's wherever `scrontab -e` was run, e.g. $HOME.)
+REPO=${REPO:-$PWD}
+if [[ ! -f "$REPO/sherlock_energy/pipeline.py" ]]; then
+    echo "$REPO is not the sherlock_energy repo root: run from there, set #SCRON --chdir, or pass REPO=/path" >&2
+    exit 2
+fi
+export PYTHONPATH="$REPO${PYTHONPATH:+:$PYTHONPATH}"
 DATA_DIR=${DATA_DIR:-$REPO/../data}   # override: sbatch --export=ALL,DATA_DIR=...
 END=$(date -u +%Y-%m-%d)
 CSV="$DATA_DIR/sacct_upto_${END}.csv"

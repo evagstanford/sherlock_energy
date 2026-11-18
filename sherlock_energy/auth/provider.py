@@ -23,6 +23,16 @@ Security choices, each against a specific attack:
   * Sessions expire a fixed time after Google sign-in (default 30 days), so
     leaving Stanford ends access within that time; access tokens live 15 min
     and are not checked against the database, so sign-out takes up to 15 min.
+
+Personal tokens for Claude Code on machines without a browser (Sherlock):
+  /cli          sign in with Stanford in any browser; the page shows one
+                `claude mcp add ... --header "Authorization: Bearer shk_..."`
+                command to paste on Sherlock. No localhost callback needed.
+  /cli/revoke   POST with that token as Bearer: deletes it.
+  * Opaque random tokens, stored hashed, checked against the database on every
+    request (so revoking is immediate), expire after cli_token_ttl (30 days).
+  * One per user: getting a new one deletes the old one.
+  * Started by a POST with a CSRF cookie, so a link can't make you replace yours.
 """
 
 from __future__ import annotations
@@ -58,6 +68,8 @@ log = logging.getLogger("sherlock_energy.auth")
 
 UNUSED_CLIENT_TTL = 24 * 3600      # a registration nobody signs in with is dropped after a day
 REUSE_GRACE = 30                   # seconds: a used code/refresh token retried this soon is a retry, not theft
+CLI_TOKEN_PREFIX = "shk_"          # personal tokens from /cli; our JWTs never start with this
+CLI_CLIENT_ID = "sherlock-cli"
 
 
 class SherlockAuthCode(AuthorizationCode):
@@ -257,6 +269,8 @@ and energy use through this server.</p>
         pending = await self.store.take(f"pending:{hashed(state)}")
         if pending is None:
             return _page("Sign-in link expired", "<p>Please start again from your AI app.</p>", 400)
+        if pending.get("kind") == "cli":
+            return await self._cli_callback(request, state, pending)
 
         def back_to_client(**params) -> Response:
             resp = _no_store(RedirectResponse(
@@ -377,6 +391,8 @@ and energy use through this server.</p>
     # ---------------------------------------------------------- every MCP request
 
     async def load_access_token(self, token: str) -> AccessToken | None:
+        if token.startswith(CLI_TOKEN_PREFIX):
+            return await self._load_cli_token(token)
         claims = self.signer.verify(token)
         if claims is None:
             return None
@@ -392,6 +408,111 @@ and energy use through this server.</p>
         if sid:
             await self.store.delete(f"session:{sid}")
             log.info("revoked session=%s", sid)
+
+    # ---------------------------------------------------------- /cli: personal tokens
+
+    @property
+    def _cli_csrf_cookie(self) -> str:
+        return self._csrf_cookie + "_cli"
+
+    async def cli_page(self, request: Request) -> Response:
+        if request.method == "POST":
+            form = await request.form()
+            sent = str(form.get("csrf", ""))
+            cookie = request.cookies.get(self._cli_csrf_cookie, "")
+            if not sent or not cookie or not hmac.compare_digest(sent, cookie):
+                return _page("Please try again", '<p>This page expired. <a href="/cli">Start again</a>.</p>', 403)
+            login_id = secrets.token_urlsafe(32)
+            await self.store.put(f"login:{login_id}", {"kind": "cli"}, self.config.login_ttl)
+            resp = await self._start_google(login_id, {"kind": "cli"}, None, request)
+            self._clear(resp, self._cli_csrf_cookie, "strict")
+            return resp
+        csrf = secrets.token_urlsafe(32)
+        days = self.config.cli_token_ttl // 86400
+        body = f"""
+<p>Use this to connect <b>Claude Code on Sherlock</b> (or any machine without a web browser).</p>
+<p>Sign in with your Stanford account here. You'll get one command to paste into your
+Sherlock terminal.</p>
+<p class="small">The token works for {days} days and can only read your own jobs.
+Getting a new one cancels your old one.</p>
+<form method="post" action="/cli">
+  <input type="hidden" name="csrf" value="{csrf}">
+  <button class="primary">Sign in with Stanford</button>
+</form>"""
+        resp = _page("Connect Claude Code on Sherlock", body)
+        resp.set_cookie(self._cli_csrf_cookie, csrf, max_age=self.config.login_ttl, path="/",
+                        secure=self.config.secure_cookies, httponly=True, samesite="strict")
+        return resp
+
+    async def _cli_callback(self, request: Request, state: str, pending: dict) -> Response:
+        def page(title: str, body: str, status: int = 200) -> Response:
+            resp = _page(title, body, status)
+            self._clear(resp, self._bind_name(state), "lax")
+            return resp
+
+        again = '<p><a href="/cli">Start again</a>.</p>'
+        if request.query_params.get("error"):
+            return page("Sign-in cancelled", again, 400)
+        try:
+            user = await self.upstream.finish(code=request.query_params.get("code", ""),
+                                              code_verifier=pending["verifier"], nonce=pending["nonce"])
+        except SignInRefused as e:
+            log.info("sign-in refused client=%s reason=%s", CLI_CLIENT_ID, e)
+            return page("Can't sign you in", f"<p>{html.escape(str(e))}</p>", 403)
+        except Exception:
+            log.exception("Google sign-in failed client=%s", CLI_CLIENT_ID)
+            return page("Sign-in failed", "<p>Couldn't reach Google. Please try again in a minute.</p>"
+                        + again, 502)
+
+        now = self._clock()
+        ttl = self.config.cli_token_ttl
+        old = await self.store.get(f"cli_user:{user.sunet_id}")
+        if old:
+            await self.store.delete(f"cli:{old['hash']}")
+        token = CLI_TOKEN_PREFIX + secrets.token_urlsafe(32)
+        await self.store.put(f"cli:{hashed(token)}", {
+            "sub": user.sunet_id, "email": user.email, "created_at": now, "expires_at": now + ttl}, ttl)
+        await self.store.put(f"cli_user:{user.sunet_id}", {"hash": hashed(token)}, ttl)
+        log.info("cli token issued user=%s replaced_old=%s", user.sunet_id, bool(old))
+
+        url = self.config.resource_url
+        cmd = (f"claude mcp remove --scope user sherlock-energy 2>/dev/null; "
+               f"claude mcp add --transport http --scope user sherlock-energy {url} "
+               f'--header "Authorization: Bearer {token}"')
+        revoke = f'curl -X POST {self.config.base_url}/cli/revoke -H "Authorization: Bearer {token}"'
+        expires = time.strftime("%B %d, %Y", time.gmtime(now + ttl))
+        body = f"""
+<p>Signed in as <b>{html.escape(user.sunet_id)}</b>. Paste this into your Sherlock terminal:</p>
+<pre>{html.escape(cmd)}</pre>
+<p>Then start <code>claude</code> and ask <i>"What partitions does Sherlock have?"</i></p>
+<p class="small">Works until {expires}. After that, or on a new machine, come back to this page.
+{'Your previous token has been cancelled. ' if old else ''}Treat this like a password:
+anyone with it can read your Sherlock job history.</p>
+<p class="small">To cancel it now:</p>
+<pre class="small">{html.escape(revoke)}</pre>"""
+        return page("Your Sherlock command", body)
+
+    async def _load_cli_token(self, token: str) -> AccessToken | None:
+        data = await self.store.get(f"cli:{hashed(token)}")
+        if not data or data["expires_at"] <= self._clock():
+            return None
+        return AccessToken(token=token, client_id=CLI_CLIENT_ID, scopes=list(self.config.scopes),
+                           expires_at=int(data["expires_at"]), resource=self.config.resource_url,
+                           subject=data["sub"], claims={"iss": self.config.issuer, "cli": True})
+
+    async def cli_revoke(self, request: Request) -> Response:
+        from starlette.responses import PlainTextResponse
+        auth = request.headers.get("authorization", "")
+        token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
+        data = await self.store.take(f"cli:{hashed(token)}") if token.startswith(CLI_TOKEN_PREFIX) else None
+        if data is None:
+            return _no_store(PlainTextResponse("No such token (already cancelled or expired).\n", 404))
+        mine = await self.store.get(f"cli_user:{data['sub']}")
+        if mine and mine.get("hash") == hashed(token):
+            await self.store.delete(f"cli_user:{data['sub']}")
+        log.info("cli token revoked user=%s", data["sub"])
+        return _no_store(PlainTextResponse("Token cancelled. Remove it from Claude Code with:\n"
+                                           "  claude mcp remove --scope user sherlock-energy\n"))
 
 
 # -------------------------------------------------------------- pages
@@ -419,7 +540,8 @@ def _page(title: str, body: str, status: int = 200, form_action: str = "") -> HT
 h1{{font-size:1.4rem;color:#8c1515}} .small{{color:#555;font-size:.9rem}}
 button{{font:inherit;padding:.55rem 1rem;margin:.5rem .5rem 0 0;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer}}
 button.primary{{background:#8c1515;color:#fff;border-color:#8c1515}}
-@media (prefers-color-scheme:dark){{body{{background:#181818;color:#eee}} .small{{color:#aaa}} h1{{color:#e06666}} button{{background:#2a2a2a;color:#eee}}}}</style>
+pre{{white-space:pre-wrap;word-break:break-all;user-select:all;background:#f3f3f3;padding:.75rem;border-radius:6px;font-size:.85rem}}
+@media (prefers-color-scheme:dark){{body{{background:#181818;color:#eee}} .small{{color:#aaa}} h1{{color:#e06666}} button{{background:#2a2a2a;color:#eee}} pre{{background:#262626}}}}</style>
 </head><body><h1>{html.escape(title)}</h1>{body}</body></html>"""
     return _no_store(HTMLResponse(doc, status), form_action)  # type: ignore[return-value]
 

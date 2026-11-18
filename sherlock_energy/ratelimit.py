@@ -8,7 +8,8 @@ ceiling is limit x --max-instances; Cloud Armor in front is the stronger,
 shared version (DEPLOY.md, "Before real users").
 
 /mcp is not limited here: it needs a valid access token, checked by signature
-only, so it costs no database read.
+only, so it costs no database read. The exception is personal tokens from
+/cli (shk_...), which cost one read each; Cloud Armor covers abuse of that.
 
 Client IP: Cloud Run's front end appends the caller's address to
 X-Forwarded-For, so the LAST entry is the one a client can't forge. Behind an
@@ -41,6 +42,7 @@ LIMITS: dict[str, tuple[int, float]] = {
     "/oauth/google/callback": (30, 600.0),
     "/token": (60, 600.0),
     "/revoke": (30, 600.0),
+    "/cli": (30, 600.0),          # also covers /cli/revoke
 }
 _MAX_TRACKED = 50_000      # addresses remembered per instance; oldest dropped first
 
