@@ -21,7 +21,7 @@ import os
 import statistics
 from datetime import date, timedelta
 
-from . import slurm, tools
+from . import nodes, slurm, tools
 
 
 def _base_id(row: dict[str, str]) -> str:
@@ -50,12 +50,14 @@ def build(path: str, days: int = 30) -> dict:
     cutoff = (end - timedelta(days=days)).isoformat()
     per_user: dict[str, tools.UsageTotals] = {}
     single_core_watts: list[float] = []
-    measured = total = 0
+    measured = total = prorated = 0
     for job in _jobs(path, cutoff):
         per_user.setdefault(job.user, tools.UsageTotals()).add(job)
         total += 1
         if job.measured_energy_j:
             measured += 1
+            if nodes.job_share(job.node_list, job.ncpus, job.ngpus) is not None:
+                prorated += 1
             if job.ncpus == 1 and job.elapsed_min and job.elapsed_min >= 10:
                 single_core_watts.append(job.measured_energy_j / (job.elapsed_min * 60))
 
@@ -73,10 +75,15 @@ def build(path: str, days: int = 30) -> dict:
                            f"{why} (it needs job steps, i.e. sacct without -X).")
     if total and measured / total < 0.9:
         caveats.append(f"Only {measured / total:.0%} of jobs have measured energy; the rest are model estimates.")
-    if len(single_core_watts) >= 100 and statistics.median(single_core_watts) > 50:
+    if measured and prorated / measured >= 0.9:
+        caveats.append(f"Measured energy is node-level (IPMI), so it was pro-rated to each job's share of its "
+                       f"node(s) ({prorated / measured:.0%} of measured jobs; the rest keep the whole-node value). "
+                       "Energy of unreserved parts of a node isn't counted for anyone.")
+    elif len(single_core_watts) >= 100 and statistics.median(single_core_watts) > 50:
         caveats.append(f"Measured energy looks node-level: 1-core jobs average "
                        f"{statistics.median(single_core_watts):.0f} W, more than one core draws. Users who run "
-                       "many small jobs on shared nodes will look higher than their real share.")
+                       "many small jobs on shared nodes will look higher than their real share. Set "
+                       "SHERLOCK_ENERGY_NODES to pro-rate it.")
 
     return {
         "generated": date.today().isoformat(),
@@ -84,6 +91,7 @@ def build(path: str, days: int = 30) -> dict:
         "period_days": days,
         "active_users": len(per_user),
         "jobs": total,
+        "energy_pro_rated_pct": round(100 * prorated / measured) if measured else 0,
         "population": f"users in {os.path.basename(path)}",
         "percentiles": percentiles,
         "caveats": caveats,
