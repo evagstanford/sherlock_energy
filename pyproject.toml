@@ -7,7 +7,10 @@ dependencies = []
 
 [project.optional-dependencies]
 mcp = ["mcp>=2"]
-test = ["pytest"]
+# Remote server with Stanford (Google) sign-in. Add "gcp" on Cloud Run for the Firestore store.
+remote = ["mcp>=2", "pyjwt[crypto]>=2.8", "httpx>=0.27"]
+gcp = ["google-cloud-firestore>=2.16"]
+test = ["pytest", "pyjwt[crypto]>=2.8", "httpx>=0.27"]
 
 [project.scripts]
 sh_energy = "sherlock_energy.cli:main"
@@ -18,4 +21,4 @@ requires = ["setuptools>=64"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["sherlock_energy"]
+packages = ["sherlock_energy", "sherlock_energy.auth"]

@@ -41,6 +41,12 @@ def csv_path() -> str | None:
     return os.environ.get("SHERLOCK_ENERGY_CSV") or None
 
 
+def data_dir() -> str | None:
+    """Folder made by server_data.py (one CSV per user + meta.json): data-dir mode.
+    This is what the Cloud Run server uses, from a mounted Cloud Storage bucket."""
+    return os.environ.get("SHERLOCK_ENERGY_DATA_DIR") or None
+
+
 def current_user() -> str:
     """Who is asking.
 
@@ -48,11 +54,13 @@ def current_user() -> str:
     Not from environment variables: anyone can set SHERLOCK_ENERGY_USER or
     USER (which getpass.getuser() reads first) to pass the own-jobs check.
     Fake mode and CSV mode may override it: fake mode only shows sample data,
-    and whoever has the CSV file can already read every row in it.
-    Remote MCP server / web tool: TODO, take the SUNet ID from the verified
-    Stanford SSO token instead. Never trust a username the AI or user types.
+    and whoever has the CSV file can already read every row in it (same for
+    a local data dir).
+    Remote MCP server: NOT used. With sign-in on, mcp_server.signed_in_user()
+    takes the SUNet ID from the verified access token instead (see auth/).
+    Never trust a username the AI or user types.
     """
-    if fake_mode() or csv_path():
+    if fake_mode() or csv_path() or data_dir():
         return os.environ.get("SHERLOCK_ENERGY_USER") or getpass.getuser()
     return pwd.getpwuid(os.getuid()).pw_name
 
@@ -310,23 +318,96 @@ def _csv_fetch_user_jobs(path: str, user: str, days: int) -> list[Job]:
     return [j for j in csv_jobs(_csv_user_rows(path, mtime, user)) if in_period(j, cutoff)]
 
 
+# ----------------------------------------------------------------- data-dir mode
+#
+# SHERLOCK_ENERGY_DATA_DIR points at the folder server_data.py writes: one CSV
+# per user (users/<user>.csv) plus meta.json. On Cloud Run it's a read-only
+# Cloud Storage mount refreshed by the nightly pipeline on Sherlock. Only the
+# asking user's file is ever opened, so job lookups need the user.
+
+@functools.lru_cache(maxsize=4)
+def _data_meta(path: str, mtime: float) -> dict:
+    import json
+    with open(path) as fh:
+        return json.load(fh)
+
+
+def data_meta() -> dict:
+    """meta.json of the data dir: data_end, data_start, generated, jobs, users."""
+    path = os.path.join(data_dir(), "meta.json")
+    return _data_meta(path, os.path.getmtime(path))
+
+
+def _data_end() -> datetime:
+    return datetime.fromisoformat(data_meta()["data_end"])
+
+
+@functools.lru_cache(maxsize=16)
+def _data_user_jobs(path: str, mtime: float, user: str) -> tuple[tuple[Job, ...], dict[str, str]]:
+    """All jobs in one user's file, parsed once per upload, plus JobIDRaw -> JobID
+    (array task 42628253_6 is also job 42628301). Rows are dropped after parsing:
+    a heavy user's month can be 100k+ jobs, and Cloud Run memory is small."""
+    raw_ids: dict[str, str] = {}
+
+    def rows(fh):
+        for r in csv.DictReader(fh):
+            if r.get("User") != user:
+                continue
+            if r.get("JobIDRaw") and r["JobIDRaw"] != r["JobID"]:
+                raw_ids[r["JobIDRaw"]] = r["JobID"].split(".")[0]
+            yield r
+
+    with open(path, newline="") as fh:
+        jobs = tuple(csv_jobs(rows(fh)))
+    return jobs, raw_ids
+
+
+def _data_jobs(user: str) -> tuple[tuple[Job, ...], dict[str, str]]:
+    from .server_data import user_file
+    path = user_file(data_dir(), user)
+    if path is None:
+        return (), {}
+    try:
+        mtime = os.path.getmtime(path)
+    except FileNotFoundError:          # no finished jobs in the exported period
+        return (), {}
+    return _data_user_jobs(path, mtime, user)
+
+
+def _data_fetch_job(job_id: str, user: str | None) -> Job | None:
+    if not user:                       # never search every user's files
+        return None
+    jobs, raw_ids = _data_jobs(user)
+    job_id = raw_ids.get(job_id, job_id)
+    return next((j for j in jobs if j.job_id == job_id), None)
+
+
+def _data_fetch_user_jobs(user: str, days: int) -> list[Job]:
+    cutoff = (_data_end() - timedelta(days=days)).isoformat()
+    return [j for j in _data_jobs(user)[0] if in_period(j, cutoff)]
+
+
 # ----------------------------------------------------------------- public API
 # other modules call these 3 functions (tools.py)
 # only this part calls sacct/sinfo
 # FUTURE: fetch_queue_status (squeue) for pending jobs and fetch_live_usage
 # (sstat) for running ones; see "Planned tools" in mcp_server.py.
 
-def fetch_job(job_id: str) -> Job | None:
+def fetch_job(job_id: str, user: str | None = None) -> Job | None:
+    """One job. Pass user (the asking user) so data-dir mode can look in their file
+    only; callers must still check job.user (tools._load_own_job does)."""
     if not JOB_ID_RE.match(str(job_id)):
         raise ValueError(f"Not a valid Slurm job ID: {job_id!r}")
     if csv_path():
         return _csv_fetch_job(csv_path(), str(job_id))
+    if data_dir():
+        return _data_fetch_job(str(job_id), user)
     jobs = _build_jobs(_rows(_run_sacct(["-j", str(job_id)])))
     return next((j for j in jobs if j.job_id == str(job_id)), None)
 
 
 def _clamp_days(days: int) -> int:
-    return max(1, min(int(days), 365 if csv_path() else 90))
+    return max(1, min(int(days), 365 if (csv_path() or data_dir()) else 90))
 
 
 def date_window(days: int) -> dict:
@@ -337,6 +418,10 @@ def date_window(days: int) -> dict:
     if csv_path():
         end = csv_data_end(csv_path(), os.path.getmtime(csv_path()))
         basis = "newest job in the data export (not today)"
+    elif data_dir():
+        end = _data_end()
+        basis = (f"newest finished job in the nightly export made {data_meta().get('generated')} "
+                 "(jobs still running, and today's, aren't included yet)")
     else:
         end, basis = datetime.now(), "now"
     return {"from": (end - timedelta(days=days)).date().isoformat(),
@@ -347,14 +432,23 @@ def fetch_user_jobs(user: str, days: int = 7) -> list[Job]:
     days = _clamp_days(days)
     if csv_path():
         return _csv_fetch_user_jobs(csv_path(), user, days)
+    if data_dir():
+        return _data_fetch_user_jobs(user, days)
     jobs = _build_jobs(_rows(_run_sacct(["-u", user, "-S", f"now-{days}days"])))
     return [j for j in jobs if j.user == user]   # fake mode returns everyone; filter here too
 
 
 def fetch_partitions() -> dict[str, dict]:
     """Partition limits. Live mode parses `sinfo`; check the output on Sherlock.
-    CSV mode has no sinfo, so it uses the example limits too."""
-    if fake_mode() or csv_path():
+    CSV mode has no sinfo, so it uses the example limits too. Data-dir mode reads
+    the partitions.json the pipeline saved from sinfo, if there is one."""
+    if data_dir() and not fake_mode():
+        path = os.path.join(data_dir(), "partitions.json")
+        if os.path.exists(path):
+            import json
+            with open(path) as fh:
+                return json.load(fh)
+    if fake_mode() or csv_path() or data_dir():
         return sample_data.PARTITIONS
     out = subprocess.run(
         ["sinfo", "--noheader", "--format=%R|%l|%m|%c|%G"],

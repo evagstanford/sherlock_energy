@@ -122,7 +122,7 @@ def _job_summary(job: slurm.Job) -> dict:
 
 
 def _load_own_job(job_id: str, user: str) -> slurm.Job:
-    job = slurm.fetch_job(str(job_id))
+    job = slurm.fetch_job(str(job_id), user)
     # Same message whether the job doesn't exist or belongs to someone else,
     # so nobody can probe for other people's job IDs.
     if job is None or job.user != user:
@@ -244,6 +244,10 @@ COMPARED_METRICS = {
 
 def _cluster_stats() -> dict | None:
     path = os.environ.get("SHERLOCK_ENERGY_STATS")
+    if not path and slurm.data_dir():                    # the pipeline puts it next to the user files
+        path = os.path.join(slurm.data_dir(), "stats.json")
+        if not os.path.exists(path):
+            return None
     if path:
         with open(path) as fh:
             return json.load(fh)
@@ -258,7 +262,8 @@ def compare_to_other_users(user: str) -> dict:
         return {"available": False, "reason": f"Couldn't read the cluster statistics file: {e}"}
     if not stats:
         return {"available": False,
-                "reason": "No cluster-wide statistics are configured yet (SHERLOCK_ENERGY_STATS is unset)."}
+                "reason": "No cluster-wide statistics are configured yet (SHERLOCK_ENERGY_STATS is unset, "
+                          "and the data folder has no stats.json)."}
     if stats.get("active_users", 0) < MIN_USERS_FOR_COMPARISON:
         return {"available": False, "reason": "Too few users in the cluster statistics to compare fairly."}
 

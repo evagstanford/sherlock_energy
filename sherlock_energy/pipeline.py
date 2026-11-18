@@ -18,6 +18,9 @@ Stages:
                 is what CSV mode (slurm._csv_user_rows) relies on. Times are UTC,
                 written like the first export: "2026-09-09 10:49:16 UTC".
   3. stats      build_stats.build() on the new CSV -> <out>_stats.json.
+  4. server     with --server-dir: server_data.build() -> one CSV per user,
+                meta.json, stats.json and partitions.json (from sinfo), the
+                folder the Cloud Run server reads (SHERLOCK_ENERGY_DATA_DIR).
 
 The CSV holds every user's usernames and job names: keep it out of git
 (.gitignore does) and readable only by your group (it's written with mode 640).
@@ -34,7 +37,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import build_stats, slurm
+from . import build_stats, server_data, slurm
 
 # Everything the first export had (minus its derived NGPUs column), plus the
 # fields slurm.SACCT_FIELDS reads that it lacked. User must stay first.
@@ -174,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--days", type=int, default=30, help="period length when --start is omitted (default 30)")
     ap.add_argument("--stats-days", type=int, help="period the comparison stats cover (default: the exported period)")
     ap.add_argument("--no-stats", action="store_true", help="only export the CSV")
+    ap.add_argument("--server-dir", help="also write the server data folder here (see server_data.py)")
     a = ap.parse_args(argv)
 
     end = _utc_date(a.end) if a.end else datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -186,9 +190,14 @@ def main(argv: list[str] | None = None) -> int:
 
     jobs, users = export(a.out, start.replace(tzinfo=None), end.replace(tzinfo=None))
     print(f"wrote {a.out}: {jobs:,} jobs from {users} users, {start:%Y-%m-%d} to {end:%Y-%m-%d} (UTC)")
-    if a.no_stats:
-        return 0
-    return build_stats.main([a.out, "--days", str(stats_days)])
+    stats = None
+    if not a.no_stats:
+        if rc := build_stats.main([a.out, "--days", str(stats_days)]):
+            return rc
+        stats = os.path.splitext(a.out)[0] + "_stats.json"
+    if a.server_dir:
+        server_data.main([a.out, "--out", a.server_dir] + (["--stats", stats] if stats else []))
+    return 0
 
 
 if __name__ == "__main__":

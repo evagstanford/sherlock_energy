@@ -23,8 +23,11 @@ Where the node table comes from (first match wins):
      (-a includes hidden owner partitions; %f is the node features, which hold
      GPU_SKU:..., the GPU model)
   2. fake mode: sample_data.NODES
-  3. on Sherlock: runs that sinfo command (read-only)
-In CSV mode without a file there's no table, and measured energy isn't pro-rated.
+  3. data-dir mode (Cloud Run): nodes.txt in the data folder, which
+     server_data.py saves from that sinfo command on Sherlock
+  4. on Sherlock: runs that sinfo command (read-only)
+In CSV or data-dir mode without a file there's no table, and measured energy
+isn't pro-rated (each result says so).
 """
 
 from __future__ import annotations
@@ -35,7 +38,7 @@ import re
 import subprocess
 from dataclasses import dataclass
 
-from . import energy, sample_data
+from . import energy, sample_data, slurm
 
 # GPU board power (manufacturer TDP), watts, keyed by Sherlock's GPU_SKU feature
 # (upper case). Unknown SKUs use energy.POWER["gpu_watts"]["default"].
@@ -125,25 +128,34 @@ def _load_file(path: str, mtime: float) -> dict[str, Node]:
         return parse_node_table(fh.read())
 
 
+SINFO_CMD = ["sinfo", "-a", "-N", "-h", "-o", "%N %c %G %f"]
+
+
+def sinfo_text() -> str:
+    """Raw node table from sinfo (read-only). server_data.py saves it as nodes.txt."""
+    return subprocess.run(SINFO_CMD, capture_output=True, text=True, check=True, timeout=60).stdout
+
+
 @functools.lru_cache(maxsize=1)
 def _load_sinfo() -> dict[str, Node]:
-    out = subprocess.run(["sinfo", "-a", "-N", "-h", "-o", "%N %c %G %f"],
-                         capture_output=True, text=True, check=True, timeout=60).stdout
-    return parse_node_table(out)
+    try:
+        return parse_node_table(sinfo_text())
+    except (OSError, subprocess.SubprocessError):
+        return {}                     # cached too, so a missing sinfo isn't retried for every job
 
 
 def node_table() -> dict[str, Node]:
     path = os.environ.get("SHERLOCK_ENERGY_NODES")
     if path:
         return _load_file(path, os.path.getmtime(path))
-    if os.environ.get("SHERLOCK_ENERGY_FAKE") == "1":
+    if slurm.fake_mode():
         return parse_node_table(sample_data.NODES)
-    if os.environ.get("SHERLOCK_ENERGY_CSV"):
+    if slurm.data_dir():
+        path = os.path.join(slurm.data_dir(), "nodes.txt")
+        return _load_file(path, os.path.getmtime(path)) if os.path.exists(path) else {}
+    if slurm.csv_path():
         return {}
-    try:
-        return _load_sinfo()
-    except (OSError, subprocess.SubprocessError):
-        return {}
+    return _load_sinfo()
 
 
 # ----------------------------------------------------------------- share

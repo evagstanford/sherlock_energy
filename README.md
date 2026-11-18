@@ -26,8 +26,13 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/pipeline.py` | sacct → CSV export → comparison stats. Run on Sherlock via `examples/sacct_pipeline.sbatch`. |
 | `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
 | `sherlock_energy/nodes.py` | Node table (cores, GPUs, GPU model) and each job's share of its node, used to pro-rate measured energy. |
+| `sherlock_energy/server_data.py` | Splits an export into one CSV per user + `meta.json`: the folder the Cloud Run server reads. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
-| `tests/` | 50 tests; start of your test matrix. |
+| `sherlock_energy/ratelimit.py` | Per-IP limits on the public sign-in endpoints of the remote server. |
+| `sherlock_energy/audit.py` | One structured log line per tool call (no script text). |
+| `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project. |
+| `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
+| `tests/` | 80 tests (30 for sign-in, in `test_auth.py`); start of your test matrix. |
 | `examples/` | A messy and a clean sbatch script. |
 
 ## Try it (anywhere, with sample data)
@@ -123,12 +128,24 @@ The CSV holds every user's usernames and job names. It's written with mode 640 a
 
 The stats file covers the exported period unless you pass `--stats-days`, so a `--days 1` test is labeled 1 day, not 30.
 
-To feed a server running on GCP, set `GCS_DEST` and the job copies the stats file there when it finishes
-(also as `sacct_latest_stats.json`). The full CSV is copied only with `GCS_UPLOAD_CSV=1`.
-See the header of `examples/sacct_pipeline.sbatch` for `GCS_KEY_FILE`.
+4. **Server data.** `--server-dir` (the sbatch passes `$DATA_DIR/server`) splits the export into
+   `users/<user>.csv` (only the columns the server reads), plus `stats.json`, `partitions.json`
+   (from `sinfo`) and `meta.json`. See `sherlock_energy/server_data.py`.
+
+To feed the server on GCP, set `GCS_DEST`: the job mirrors the server folder to `$GCS_DEST/current/`,
+which Cloud Run mounts (`SHERLOCK_ENERGY_DATA_DIR`). Setup, and running it nightly with
+`examples/sacct_pipeline.scrontab`: DEPLOY.md step 10. The full CSV is copied only with `GCS_UPLOAD_CSV=1`.
+The sbatch keeps the 7 newest dated CSVs in `$DATA_DIR` and deletes older ones.
+
+Try data-dir mode locally on an existing export:
+```bash
+python -m sherlock_energy.server_data ~/Downloads/sacct_energy.csv --stats ~/Downloads/sacct_energy_stats.json \
+  --out ~/Downloads/server_data --no-partitions
+SHERLOCK_ENERGY_DATA_DIR=~/Downloads/server_data SHERLOCK_ENERGY_USER=<username> sh_energy recent --days 7
+```
 
 ```bash
-sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy examples/sacct_pipeline.sbatch
+sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy,GCS_PROJECT=PROJECT_ID examples/sacct_pipeline.sbatch
 ```
 
 ## On Sherlock (real data)
@@ -148,8 +165,17 @@ MCP tools: `review_job_script`, `check_job`, `list_my_jobs`, `summarize_my_usage
 They're named after steps in normal Slurm work, not after energy, and every result includes energy,
 so the AI reaches for them during ordinary work and energy comes up without anyone asking.
 
-Remote (HTTP): `python -m sherlock_energy.mcp_server --http --port 8000`.
-**Do not expose this publicly until Stanford SSO is wired in** (see TODO 1).
+Local HTTP, no sign-in: `python -m sherlock_energy.mcp_server --http --port 8000` (localhost only;
+it refuses any other `--host` unless sign-in is configured).
+
+## Remote server with Stanford sign-in (Google Cloud Run)
+
+Users add the server's URL in their AI app, sign in with their Stanford Google account, and
+every tool answers only for their SUNet ID (taken from the verified token, never from the AI).
+How it works and why: `sherlock_energy/auth/__init__.py` and the top of `auth/provider.py`.
+
+**Deploying:** step-by-step instructions for a fresh Google Cloud project are in [`DEPLOY.md`](DEPLOY.md)
+(the `Dockerfile` here is what Cloud Run builds). All settings: `sherlock_energy/auth/config.py`.
 
 ## Job-end summary (Slurm epilog)
 
@@ -161,14 +187,18 @@ How the output file is found and which user runs it depends on Sherlock's setup;
 
 ## TODO before real use
 
-1. **Identity for remote use.** `slurm.current_user()` must take the SUNet ID from the verified SSO token. Never from text the AI or user provides.
+1. **Identity for remote use.** Built (`auth/`). Open items:
+   - **Confirm with University IT** that every stanford.edu Google account's primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email; a functional or sponsored account whose address happened to equal someone's SUNet ID would see their jobs. Safer long-term: Stanford's own OIDC login (which returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup on the Google account ID.
+   - **Rate limits**: built for the public sign-in endpoints (`ratelimit.py`, per IP, per instance). Cloud Armor in front is still the stronger, shared limit; keep `--max-instances` set.
+   - **Sign-out delay**: access tokens are checked by signature only, so they work for up to 15 min after sign-out or a detected stolen token, and someone who leaves Stanford keeps access until their 30-day sign-in expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
+   - **Data source**: built (nightly export → Cloud Storage → `SHERLOCK_ENERGY_DATA_DIR`, DEPLOY.md step 10). Confirm with SRCC that the export may leave Sherlock.
 2. **Energy model.** Replace `energy.POWER` (and the formula if needed) with the previous intern's method and Sherlock's real CPU/GPU power figures and PUE.
 3. **Ask SRCC:** Is `ConsumedEnergy` recorded (which plugin: RAPL or IPMI)? Is GPU utilization (`gres/gpuutil`) recorded? Can the epilog append to job output?
 4. **Partitions.** Check `fetch_partitions()` against real `sinfo` output; the sample limits are examples only.
 5. **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are guesses. Tune them with real job data.
 6. **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
 7. **Cluster comparison data.** Ask SRCC for an anonymized percentile file (format in `tools.py`, sample in `sample_data.CLUSTER_STATS`) and point `SHERLOCK_ENERGY_STATS` at it. Without it, the comparison says it's unavailable.
-8. **Logging.** For impact measurement, log each tool call (user, tool, job ID, findings) — decide retention for pasted scripts.
+8. **Logging.** Built (`audit.py`): one JSON line per tool call (user, tool, job ID, finding codes, energy). Pasted scripts are never logged, only their length and a short hash. Retention = the Cloud Logging bucket (30 days by default).
 
 ## Adding a rule to the error catalog
 
