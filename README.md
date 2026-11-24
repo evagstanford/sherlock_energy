@@ -165,6 +165,17 @@ Users add the server's URL in their AI app, sign in with their Stanford Google a
 every tool answers only for their SUNet ID (taken from the verified token, never from the AI).
 How it works and why: `sherlock_energy/auth/__init__.py` and the top of `auth/provider.py`.
 
+How users connect:
+- **Claude Code on Sherlock (or any SSH session):** open `<server URL>/cli` in any browser, sign
+  in with Stanford, and paste the one command it shows into the terminal. Lasts 30 days.
+- **Claude Code on your own computer:** `claude mcp add --transport http sherlock-energy <server URL>/mcp`,
+  then `/mcp` → Authenticate.
+- **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → `<server URL>/mcp`.
+
+If someone on Sherlock uses `/mcp` → Authenticate anyway, the sign-in page asks where Claude Code
+is running. If they pick "another machine over SSH", the last page shows the URL to paste back
+into Claude Code (with a Copy button), so they never hit "site can't be reached".
+
 **Deploying:** step-by-step instructions for a fresh Google Cloud project are in [`DEPLOY.md`](DEPLOY.md)
 (the `Dockerfile` here is what Cloud Run builds). All settings: `sherlock_energy/auth/config.py`.
 

@@ -24,6 +24,17 @@ Security choices, each against a specific attack:
     leaving Stanford ends access within that time; access tokens live 15 min
     and are not checked against the database, so sign-out takes up to 15 min.
 
+Claude Code over SSH (it returns to http://localhost:<port> on the REMOTE machine,
+which the user's browser can't reach):
+  * For loopback redirect URIs the consent page asks "Where is Claude Code running?"
+    and links to /cli. "This computer": the usual redirect. "Another machine over
+    SSH": instead of redirecting into "site can't be reached", the last page shows
+    the localhost URL with a Copy button, to paste into Claude Code. That URL is
+    what the address bar would have shown anyway; the code in it is one-time,
+    short-lived and useless without the client's PKCE verifier.
+  * Loopback logins always show the consent page (the answer can change between
+    sign-ins); the last answer is preselected.
+
 Personal tokens for Claude Code on machines without a browser (Sherlock):
   /cli          sign in with Stanford in any browser; the page shows one
                 `claude mcp add ... --header "Authorization: Bearer shk_..."`
@@ -98,6 +109,7 @@ class StanfordOAuthProvider:
         self._csrf_cookie = prefix + "sherlock_csrf"
         self._bind_cookie = prefix + "sherlock_login"
         self._consent_cookie = prefix + "sherlock_consent"
+        self._where_cookie = prefix + "sherlock_where"   # "local" / "remote": last answer, not secret
 
     # ---------------------------------------------------------- clients
 
@@ -108,7 +120,7 @@ class StanfordOAuthProvider:
         p = urlparse(uri)
         if p.fragment or p.username or p.password:
             return False
-        if (p.hostname or "").lower() in LOOPBACK_HOSTS:
+        if _is_loopback(uri):
             return p.scheme in ("http", "https")
         return uri in self.config.redirect_uris
 
@@ -160,12 +172,25 @@ class StanfordOAuthProvider:
         client = await self.get_client(login["client_id"])
         if client is None:
             return _page("Unknown app", "<p>Please reconnect from your AI app.</p>", 400)
-        if client.client_id in self._approved_clients(request):
+        loopback = _is_loopback(login["redirect_uri"])
+        if client.client_id in self._approved_clients(request) and not loopback:
             return await self._start_google(login_id, login, client, request)
 
         csrf = secrets.token_urlsafe(32)
         name = html.escape(client.client_name or "An unnamed app")
         dest = html.escape(login["redirect_uri"])
+        where = ""
+        if loopback:
+            remote = request.cookies.get(self._where_cookie) == "remote"
+            where = f"""
+  <fieldset><legend>Where is {name} running?</legend>
+    <label><input type="radio" name="where" value="local"{"" if remote else " checked"}>
+      On this computer</label>
+    <label><input type="radio" name="where" value="remote"{" checked" if remote else ""}>
+      On another machine over SSH (e.g. Sherlock)</label>
+  </fieldset>
+  <p class="small">On Sherlock? <a href="/cli">Get a one-line setup command instead</a>:
+  no copying URLs, and it lasts {self.config.cli_token_ttl // 86400} days.</p>"""
         body = f"""
 <p>An app calling itself <b>{name}</b> wants to read your Sherlock job history
 and energy use through this server.</p>
@@ -174,7 +199,7 @@ and energy use through this server.</p>
 <p class="small">It can only read your own jobs. It can't submit, change or cancel jobs.</p>
 <form method="post" action="/oauth/consent">
   <input type="hidden" name="login" value="{html.escape(login_id)}">
-  <input type="hidden" name="csrf" value="{csrf}">
+  <input type="hidden" name="csrf" value="{csrf}">{where}
   <button name="action" value="allow" class="primary">Allow and sign in with Stanford</button>
   <button name="action" value="deny">Deny</button>
 </form>"""
@@ -200,7 +225,13 @@ and energy use through this server.</p>
             log.info("consent denied client=%s", client.client_id)
             return _no_store(RedirectResponse(construct_redirect_uri(
                 login["redirect_uri"], error="access_denied", state=login["state"]), 303))
+        where = "remote" if form.get("where") == "remote" else "local"
+        if _is_loopback(login["redirect_uri"]):
+            login = {**login, "show_code": where == "remote"}
         resp = await self._start_google(login_id, login, client, request)
+        if _is_loopback(login["redirect_uri"]):
+            resp.set_cookie(self._where_cookie, where, max_age=365 * 24 * 3600, path="/",
+                            secure=self.config.secure_cookies, httponly=True, samesite="lax")
         approved = [c for c in self._approved_list(request) if c != client.client_id] + [client.client_id]
         resp.set_cookie(self._consent_cookie, self._sign_consent(approved),
                         max_age=365 * 24 * 3600, path="/", secure=self.config.secure_cookies,
@@ -273,8 +304,11 @@ and energy use through this server.</p>
             return await self._cli_callback(request, state, pending)
 
         def back_to_client(**params) -> Response:
-            resp = _no_store(RedirectResponse(
-                construct_redirect_uri(pending["redirect_uri"], state=pending["state"], **params), 302))
+            url = construct_redirect_uri(pending["redirect_uri"], state=pending["state"], **params)
+            if pending.get("show_code"):      # Claude Code over SSH: its localhost isn't this browser's
+                resp = _paste_page(url, error="error" in params)
+            else:
+                resp = _no_store(RedirectResponse(url, 302))
             self._clear(resp, self._bind_name(state), "lax")
             return resp
 
@@ -522,28 +556,62 @@ def _origin(uri: str) -> str:
     return f"{p.scheme}://{p.netloc}"
 
 
-def _no_store(resp: Response, form_action: str = "") -> Response:
+def _is_loopback(uri: str) -> bool:
+    return (urlparse(uri).hostname or "").lower() in LOOPBACK_HOSTS
+
+
+def _no_store(resp: Response, form_action: str = "", script_nonce: str = "") -> Response:
     resp.headers["Cache-Control"] = "no-store"
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["X-Frame-Options"] = "DENY"
     # form-action also covers where the form's redirect goes (Google on Allow, the app on Deny).
+    script = f"script-src 'nonce-{script_nonce}'; " if script_nonce else ""
     resp.headers["Content-Security-Policy"] = (
-        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; "
+        f"default-src 'none'; {script}style-src 'unsafe-inline'; frame-ancestors 'none'; "
         f"form-action 'self' https://accounts.google.com {form_action}".rstrip())
     return resp
 
 
-def _page(title: str, body: str, status: int = 200, form_action: str = "") -> HTMLResponse:
+def _page(title: str, body: str, status: int = 200, form_action: str = "",
+          script: str = "") -> HTMLResponse:
+    nonce = secrets.token_urlsafe(16) if script else ""
+    tag = f'<script nonce="{nonce}">{script}</script>' if script else ""
     doc = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>{html.escape(title)}</title>
 <style>body{{font:16px/1.5 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem;color:#222}}
 h1{{font-size:1.4rem;color:#8c1515}} .small{{color:#555;font-size:.9rem}}
 button{{font:inherit;padding:.55rem 1rem;margin:.5rem .5rem 0 0;border-radius:6px;border:1px solid #999;background:#fff;cursor:pointer}}
 button.primary{{background:#8c1515;color:#fff;border-color:#8c1515}}
+fieldset{{border:1px solid #ccc;border-radius:6px;margin:1rem 0;padding:.5rem .9rem}} label{{display:block;margin:.25rem 0}}
 pre{{white-space:pre-wrap;word-break:break-all;user-select:all;background:#f3f3f3;padding:.75rem;border-radius:6px;font-size:.85rem}}
-@media (prefers-color-scheme:dark){{body{{background:#181818;color:#eee}} .small{{color:#aaa}} h1{{color:#e06666}} button{{background:#2a2a2a;color:#eee}} pre{{background:#262626}}}}</style>
-</head><body><h1>{html.escape(title)}</h1>{body}</body></html>"""
-    return _no_store(HTMLResponse(doc, status), form_action)  # type: ignore[return-value]
+@media (prefers-color-scheme:dark){{body{{background:#181818;color:#eee}} .small{{color:#aaa}} h1{{color:#e06666}} button{{background:#2a2a2a;color:#eee}} pre{{background:#262626}} a{{color:#8ab4f8}}}}</style>
+</head><body><h1>{html.escape(title)}</h1>{body}{tag}</body></html>"""
+    return _no_store(HTMLResponse(doc, status), form_action, nonce)  # type: ignore[return-value]
+
+
+_COPY_JS = """document.getElementById('copy').onclick=function(){
+var b=this;navigator.clipboard.writeText(document.getElementById('url').textContent).then(
+function(){b.textContent='Copied';setTimeout(function(){b.textContent='Copy'},2000)},
+function(){b.textContent='Select the text above and copy it'})};"""
+
+
+def _paste_page(url: str, error: bool = False) -> HTMLResponse:
+    """Last page for Claude Code over SSH: the URL its localhost listener was waiting for."""
+    if error:
+        lead = "<p>Sign-in was cancelled. To let Claude Code know, paste this into it:</p>"
+        title = "Sign-in cancelled"
+    else:
+        lead = "<p>You're signed in. One last step: copy this and paste it into Claude Code:</p>"
+        title = "Almost done"
+    body = f"""{lead}
+<pre id="url">{html.escape(url)}</pre>
+<button id="copy" class="primary" type="button">Copy</button>
+<p class="small">Claude Code is waiting for this address on the machine it runs on.
+Your browser can't reach that machine, so you carry it over. It works once, for the next
+few minutes, and only for the Claude Code that started this sign-in.</p>
+<p class="small">Using Sherlock regularly? <a href="/cli">Get a one-line setup command</a>
+and skip this step next time.</p>"""
+    return _page(title, body, script=_COPY_JS)
 
 
 # -------------------------------------------------------------- assembly

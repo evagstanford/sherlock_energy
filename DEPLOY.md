@@ -186,19 +186,23 @@ curl -s "$BASE_URL/.well-known/oauth-protected-resource/mcp"   # names $BASE_URL
    - Ask *"Check Sherlock job 4417"*. You should get **"No job 4417 found for user
      <your SUNet ID>"**. That job belongs to the sample user `jdoe`, so this answer proves the
      server used your signed-in identity.
-4. **Claude Code** (optional):
-   ```bash
-   claude mcp add --transport http sherlock-energy "$BASE_URL/mcp"
-   ```
-   Then run `/mcp` inside Claude Code and choose **Authenticate**.
-
-   This needs a browser on the same machine. **On Sherlock** (or any SSH session), use a
-   personal token instead:
+4. **Claude Code on Sherlock** (or any SSH session). This is the link to give Sherlock users:
+   `$BASE_URL/cli`.
    - In any browser, open `$BASE_URL/cli` and sign in with Stanford.
    - Paste the one command it shows into the Sherlock terminal. Done.
    - The token lasts 30 days (`SHERLOCK_AUTH_CLI_TOKEN_TTL`); getting a new one cancels the
      old one. The page also shows a `curl .../cli/revoke` command to cancel it.
-   - This is the link to give Sherlock users: `$BASE_URL/cli`.
+5. **Claude Code on your own computer** (optional):
+   ```bash
+   claude mcp add --transport http sherlock-energy "$BASE_URL/mcp"
+   ```
+   Then run `/mcp` inside Claude Code and choose **Authenticate**. The sign-in page asks
+   **Where is Claude Code running?** Keep **On this computer** and it finishes on its own.
+
+   If Claude Code is actually on another machine (someone ran `/mcp` on Sherlock), choosing
+   **On another machine over SSH** makes the last page show the URL to paste back into
+   Claude Code, with a Copy button, instead of a "site can't be reached" error. That page
+   also links to `/cli` for next time.
 
 Watch it happen:
 
