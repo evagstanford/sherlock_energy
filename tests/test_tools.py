@@ -366,6 +366,58 @@ def test_period_counts_jobs_by_end_not_submit(tmp_path, monkeypatch):
     assert build_stats.build(str(path), days=1)["jobs"] == 2
 
 
+# ---------------------------------------------------------------- pro-rating measured (whole-node) energy
+
+def test_expand_hostlist():
+    from sherlock_energy.nodes import expand_hostlist
+    assert expand_hostlist("sh03-01n[01-03,07],sh04-02n05") == [
+        "sh03-01n01", "sh03-01n02", "sh03-01n03", "sh03-01n07", "sh04-02n05"]
+    assert expand_hostlist("sh02-12n04") == ["sh02-12n04"]
+    assert expand_hostlist("None assigned") == []
+
+
+def test_parse_node_table_reads_gpus_and_sku():
+    from sherlock_energy.nodes import parse_node_table
+    t = parse_node_table("NODELIST CPUS GRES\nsh02-01n01 20 (null)\nsh03-12n01 32 gpu:4(S:0-1) "
+                         "CPU_MNF:AMD,GPU_SKU:A100_SXM4\nsh03-12n01 32 gpu:4(S:0-1) CPU_MNF:AMD,GPU_SKU:A100_SXM4\n")
+    assert len(t) == 2 and t["sh02-01n01"].gpus == 0 and t["sh02-01n01"].w_gpu == 0
+    assert t["sh03-12n01"].gpus == 4 and t["sh03-12n01"].gpu_sku == "A100_SXM4"
+
+
+def test_shares_on_a_shared_gpu_node_add_up_to_at_most_one():
+    from sherlock_energy import nodes
+    w = nodes.parse_node_table(sample_data_nodes())["sh03-12n01"].w_gpu
+    a = nodes.job_share("sh03-12n01", cores=8, gpus=1)["share"]
+    b = nodes.job_share("sh03-12n01", cores=16, gpus=0)["share"]      # CPU-only job on a GPU node
+    c = nodes.job_share("sh03-12n01", cores=4, gpus=3)["share"]
+    assert b == pytest.approx((1 - w) * 0.5, abs=1e-3) and b > 0
+    assert c > a > b and a + b + c <= 1
+    assert nodes.job_share("sh03-12n01", cores=32, gpus=4)["share"] == 1      # whole node: unchanged
+
+
+def test_multi_node_job_shares_all_its_nodes():
+    from sherlock_energy import nodes
+    assert nodes.job_share("sh03-01n[05-06]", cores=64, gpus=0)["share"] == 1
+    assert nodes.job_share("sh03-01n[05-06]", cores=16, gpus=0)["share"] == 0.25
+
+
+def test_measured_energy_is_pro_rated():
+    d = tools.get_job("4417", "jdoe")["energy"]                       # 8 of 32 cores, all 4 GPUs
+    assert d["method"].startswith("measured") and "pro-rated" in d["method"]
+    assert 0 < d["share_of_node"] < 1
+    assert d["total_kwh"] == pytest.approx(d["node_measured_kwh"] * d["share_of_node"], abs=0.01)
+
+
+def test_unknown_node_keeps_measured_value_and_says_so(export_csv):
+    d = tools.get_job("100_1", "jdoe")["energy"]                      # CSV mode, no node table
+    assert d["total_kwh"] == 2.0 and "not pro-rated" in d["method"]
+
+
+def sample_data_nodes():
+    from sherlock_energy import sample_data
+    return sample_data.NODES
+
+
 # ---------------------------------------------------------------- data-dir mode (Cloud Run)
 
 @pytest.fixture
@@ -420,3 +472,11 @@ def test_data_dir_period_and_partitions(data_dir):
     assert slurm.fetch_partitions() is sample_data.PARTITIONS
     (data_dir / "partitions.json").write_text(json.dumps({"normal": {"max_time_min": 2880}}))
     assert slurm.fetch_partitions() == {"normal": {"max_time_min": 2880}}
+
+
+def test_data_dir_pro_rates_with_saved_node_table(data_dir):
+    d = tools.get_job("101", "jdoe")["energy"]                        # no nodes.txt: whole-node value
+    assert "not pro-rated" in d["method"]
+    (data_dir / "nodes.txt").write_text("sh03-01n01 32 gpu:4(S:0-1) GPU_SKU:A100_SXM4\n")
+    d = tools.get_job("101", "jdoe")["energy"]                        # 8 of 32 cores, 1 of 4 GPUs
+    assert "pro-rated" in d["method"] and "not" not in d["method"] and 0 < d["share_of_node"] < 1

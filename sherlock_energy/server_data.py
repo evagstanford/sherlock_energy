@@ -11,6 +11,8 @@ Layout:
   meta.json            data_end (newest job End, UTC), data_start, jobs, users, generated
   stats.json           the anonymized comparison file (build_stats.py), if given
   partitions.json      partition limits from `sinfo`, when run on Sherlock
+  nodes.txt            node table from `sinfo` (cores, GPUs, GPU model), when run on
+                       Sherlock; the server uses it to pro-rate measured energy (nodes.py)
   users/<user>.csv     one user's jobs, header first; only the columns the server
                        reads (SERVER_FIELDS), User first
 
@@ -35,13 +37,14 @@ import shutil
 import sys
 from datetime import date
 
-from . import slurm
+from . import nodes, slurm
 
 # Usernames become file names: allow only what SUNet IDs and Unix accounts use.
 USER_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,63}$")
 _MAX_OPEN = 200            # file handles kept open while splitting
 # Only the columns the server reads (slurm.SACCT_FIELDS) go to the bucket; the
-# rest (Group, Account, NodeList, disk I/O ...) stays on Sherlock.
+# rest (Group, Account, disk I/O ...) stays on Sherlock. NodeList goes too: measured
+# energy is per node, and the server needs it to pro-rate each job's share.
 SERVER_FIELDS = ["User", "JobID", "JobIDRaw"] + [f for f in slurm.SACCT_FIELDS if f not in ("User", "JobID")]
 
 
@@ -124,6 +127,15 @@ def build(src: str, out: str, stats: str | None = None, partitions: bool = True)
                 if parts is not slurm.sample_data.PARTITIONS:      # don't publish example limits as real
                     with open(os.path.join(tmp, "partitions.json"), "w") as fh:
                         json.dump(parts, fh, indent=1)
+            try:                    # a saved table (SHERLOCK_ENERGY_NODES) wins, else live sinfo
+                saved = os.environ.get("SHERLOCK_ENERGY_NODES")
+                table = open(saved).read() if saved else nodes.sinfo_text()
+            except (OSError, slurm.subprocess.SubprocessError) as e:
+                print(f"note: no nodes.txt ({e}); the server won't pro-rate measured energy",
+                      file=sys.stderr)
+            else:
+                with open(os.path.join(tmp, "nodes.txt"), "w") as fh:
+                    fh.write(table)
         with open(os.path.join(tmp, "meta.json"), "w") as fh:
             json.dump(meta, fh, indent=1)
     finally:
