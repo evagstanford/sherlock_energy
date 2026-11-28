@@ -59,6 +59,7 @@ from mcp.server.auth.provider import (
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
+from .. import audit
 from .config import LOOPBACK_HOSTS, AuthConfig
 from .store import Store, hashed, make_store
 from .tokens import TokenSigner
@@ -197,7 +198,8 @@ and energy use through this server.</p>
             return _page("Sign-in link expired", "<p>Please start again from your AI app.</p>", 400)
         if form.get("action") != "allow":
             await self.store.delete(f"login:{login_id}")
-            log.info("consent denied client=%s", client.client_id)
+            audit.emit("consent_denied", message=f"consent denied client={client.client_id}",
+                       client=client.client_id, client_name=client.client_name)
             return _no_store(RedirectResponse(construct_redirect_uri(
                 login["redirect_uri"], error="access_denied", state=login["state"]), 303))
         resp = await self._start_google(login_id, login, client, request)
@@ -284,10 +286,13 @@ and energy use through this server.</p>
             user = await self.upstream.finish(code=q.get("code", ""), code_verifier=pending["verifier"],
                                               nonce=pending["nonce"])
         except SignInRefused as e:
-            log.info("sign-in refused client=%s reason=%s", pending["client_id"], e)
+            audit.emit("sign_in_refused", "NOTICE", f"sign-in refused client={pending['client_id']} reason={e}",
+                       client=pending["client_id"], reason=str(e))
             return _page("Can't sign you in", f"<p>{html.escape(str(e))}</p>", 403)
         except Exception:
             log.exception("Google sign-in failed client=%s", pending["client_id"])
+            audit.emit("sign_in_failed", "ERROR", f"Google sign-in failed client={pending['client_id']}",
+                       client=pending["client_id"])
             return _page("Sign-in failed", "<p>Couldn't reach Google. Please try again "
                          "from your AI app in a minute.</p>", 502)
 
@@ -310,7 +315,9 @@ and energy use through this server.</p>
             "resource": pending["resource"], "subject": user.sunet_id, "session_id": session_id,
             "expires_at": now + self.config.code_ttl,
         }, self.config.code_ttl)
-        log.info("sign-in ok user=%s client=%s session=%s", user.sunet_id, pending["client_id"], session_id)
+        audit.emit("sign_in", message=f"sign-in ok user={user.sunet_id} client={pending['client_id']} session={session_id}",
+                   user=user.sunet_id, google_sub=user.google_sub, client=pending["client_id"],
+                   client_name=client.client_name if client else None, via="oauth", session=session_id)
         return back_to_client(code=code)
 
     # ---------------------------------------------------------- /token: codes
@@ -324,7 +331,8 @@ and energy use through this server.</p>
         if self._clock() - used.get("used_at", 0) <= REUSE_GRACE:
             return
         await self.store.delete(f"session:{used['session_id']}")
-        log.warning("%s reuse; ended session=%s user=%s", kind, used["session_id"], used.get("sub"))
+        audit.emit("token_reuse", "ALERT", f"{kind} reuse; ended session={used['session_id']} user={used.get('sub')}",
+                   user=used.get("sub"), session=used["session_id"], kind=kind)
 
     async def load_authorization_code(self, client, authorization_code: str) -> SherlockAuthCode | None:
         data = await self.store.get(f"code:{hashed(authorization_code)}")
@@ -407,7 +415,8 @@ and energy use through this server.</p>
         sid = getattr(token, "session_id", None) or (getattr(token, "claims", None) or {}).get("sid")
         if sid:
             await self.store.delete(f"session:{sid}")
-            log.info("revoked session=%s", sid)
+            audit.emit("sign_out", message=f"revoked session={sid}", session=sid,
+                       user=getattr(token, "subject", None), client=getattr(token, "client_id", None))
 
     # ---------------------------------------------------------- /cli: personal tokens
 
@@ -457,10 +466,13 @@ Getting a new one cancels your old one.</p>
             user = await self.upstream.finish(code=request.query_params.get("code", ""),
                                               code_verifier=pending["verifier"], nonce=pending["nonce"])
         except SignInRefused as e:
-            log.info("sign-in refused client=%s reason=%s", CLI_CLIENT_ID, e)
+            audit.emit("sign_in_refused", "NOTICE", f"sign-in refused client={CLI_CLIENT_ID} reason={e}",
+                       client=CLI_CLIENT_ID, reason=str(e))
             return page("Can't sign you in", f"<p>{html.escape(str(e))}</p>", 403)
         except Exception:
             log.exception("Google sign-in failed client=%s", CLI_CLIENT_ID)
+            audit.emit("sign_in_failed", "ERROR", f"Google sign-in failed client={CLI_CLIENT_ID}",
+                       client=CLI_CLIENT_ID)
             return page("Sign-in failed", "<p>Couldn't reach Google. Please try again in a minute.</p>"
                         + again, 502)
 
@@ -473,7 +485,9 @@ Getting a new one cancels your old one.</p>
         await self.store.put(f"cli:{hashed(token)}", {
             "sub": user.sunet_id, "email": user.email, "created_at": now, "expires_at": now + ttl}, ttl)
         await self.store.put(f"cli_user:{user.sunet_id}", {"hash": hashed(token)}, ttl)
-        log.info("cli token issued user=%s replaced_old=%s", user.sunet_id, bool(old))
+        audit.emit("cli_token_issued", message=f"cli token issued user={user.sunet_id} replaced_old={bool(old)}",
+                   user=user.sunet_id, google_sub=user.google_sub, client=CLI_CLIENT_ID, via="cli",
+                   replaced_old=bool(old))
 
         url = self.config.resource_url
         cmd = (f"claude mcp remove --scope user sherlock-energy 2>/dev/null; "
@@ -510,7 +524,8 @@ anyone with it can read your Sherlock job history.</p>
         mine = await self.store.get(f"cli_user:{data['sub']}")
         if mine and mine.get("hash") == hashed(token):
             await self.store.delete(f"cli_user:{data['sub']}")
-        log.info("cli token revoked user=%s", data["sub"])
+        audit.emit("cli_token_revoked", message=f"cli token revoked user={data['sub']}",
+                   user=data["sub"], client=CLI_CLIENT_ID, via="cli")
         return _no_store(PlainTextResponse("Token cancelled. Remove it from Claude Code with:\n"
                                            "  claude mcp remove --scope user sherlock-energy\n"))
 

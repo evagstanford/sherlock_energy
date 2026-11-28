@@ -1,0 +1,195 @@
+{
+  "displayName": "Sherlock Energy audit",
+  "labels": {"sherlock-energy": ""},
+  "mosaicLayout": {
+    "columns": 48,
+    "tiles": [
+      {
+        "xPos": 0, "yPos": 0, "width": 12, "height": 8,
+        "widget": {
+          "title": "Active users, last 24 h",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "timeSeriesFilter": {
+                "filter": "metric.type=\"logging.googleapis.com/user/sherlock_tool_calls\" resource.type=\"cloud_run_revision\"",
+                "aggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_SUM",
+                                "crossSeriesReducer": "REDUCE_SUM", "groupByFields": ["metric.label.\"user\""]},
+                "secondaryAggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_MAX",
+                                         "crossSeriesReducer": "REDUCE_COUNT"}
+              }
+            },
+            "sparkChartView": {"sparkChartType": "SPARK_BAR"}
+          }
+        }
+      },
+      {
+        "xPos": 12, "yPos": 0, "width": 12, "height": 8,
+        "widget": {
+          "title": "Tool calls, last 24 h",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "timeSeriesFilter": {
+                "filter": "metric.type=\"logging.googleapis.com/user/sherlock_tool_calls\" resource.type=\"cloud_run_revision\"",
+                "aggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_SUM",
+                                "crossSeriesReducer": "REDUCE_SUM"}
+              }
+            },
+            "sparkChartView": {"sparkChartType": "SPARK_BAR"}
+          }
+        }
+      },
+      {
+        "xPos": 24, "yPos": 0, "width": 12, "height": 8,
+        "widget": {
+          "title": "Sign-ins, last 24 h",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "timeSeriesFilter": {
+                "filter": "metric.type=\"logging.googleapis.com/user/sherlock_auth_events\" resource.type=\"cloud_run_revision\" (metric.label.\"event\"=\"sign_in\" OR metric.label.\"event\"=\"cli_token_issued\")",
+                "aggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_SUM",
+                                "crossSeriesReducer": "REDUCE_SUM"}
+              }
+            },
+            "sparkChartView": {"sparkChartType": "SPARK_BAR"}
+          }
+        }
+      },
+      {
+        "xPos": 36, "yPos": 0, "width": 12, "height": 8,
+        "widget": {
+          "title": "Security events, last 24 h (should be 0)",
+          "scorecard": {
+            "timeSeriesQuery": {
+              "timeSeriesFilter": {
+                "filter": "metric.type=\"logging.googleapis.com/user/sherlock_security_events\" resource.type=\"cloud_run_revision\"",
+                "aggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_SUM",
+                                "crossSeriesReducer": "REDUCE_SUM"}
+              }
+            },
+            "thresholds": [{"value": 0.5, "color": "RED", "direction": "ABOVE"}]
+          }
+        }
+      },
+      {
+        "xPos": 0, "yPos": 8, "width": 24, "height": 16,
+        "widget": {
+          "title": "Daily active users",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/sherlock_tool_calls\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_SUM",
+                                  "crossSeriesReducer": "REDUCE_SUM", "groupByFields": ["metric.label.\"user\""]},
+                  "secondaryAggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_MAX",
+                                           "crossSeriesReducer": "REDUCE_COUNT"}
+                }
+              },
+              "plotType": "STACKED_BAR",
+              "legendTemplate": "users",
+              "minAlignmentPeriod": "86400s"
+            }],
+            "yAxis": {"label": "users", "scale": "LINEAR"}
+          }
+        }
+      },
+      {
+        "xPos": 24, "yPos": 8, "width": 24, "height": 16,
+        "widget": {
+          "title": "Tool calls per hour, by tool",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/sherlock_tool_calls\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {"alignmentPeriod": "3600s", "perSeriesAligner": "ALIGN_SUM",
+                                  "crossSeriesReducer": "REDUCE_SUM", "groupByFields": ["metric.label.\"tool\""]}
+                }
+              },
+              "plotType": "STACKED_BAR",
+              "minAlignmentPeriod": "3600s"
+            }]
+          }
+        }
+      },
+      {
+        "xPos": 0, "yPos": 24, "width": 24, "height": 16,
+        "widget": {
+          "title": "Tool call outcomes per hour (denied = job not theirs or no such job)",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/sherlock_tool_calls\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {"alignmentPeriod": "3600s", "perSeriesAligner": "ALIGN_SUM",
+                                  "crossSeriesReducer": "REDUCE_SUM", "groupByFields": ["metric.label.\"outcome\""]}
+                }
+              },
+              "plotType": "STACKED_BAR",
+              "minAlignmentPeriod": "3600s"
+            }]
+          }
+        }
+      },
+      {
+        "xPos": 24, "yPos": 24, "width": 24, "height": 16,
+        "widget": {
+          "title": "Sign-in events per day",
+          "xyChart": {
+            "dataSets": [{
+              "timeSeriesQuery": {
+                "timeSeriesFilter": {
+                  "filter": "metric.type=\"logging.googleapis.com/user/sherlock_auth_events\" resource.type=\"cloud_run_revision\"",
+                  "aggregation": {"alignmentPeriod": "86400s", "perSeriesAligner": "ALIGN_SUM",
+                                  "crossSeriesReducer": "REDUCE_SUM", "groupByFields": ["metric.label.\"event\""]}
+                }
+              },
+              "plotType": "STACKED_BAR",
+              "minAlignmentPeriod": "86400s"
+            }]
+          }
+        }
+      },
+      {
+        "xPos": 0, "yPos": 40, "width": 24, "height": 20,
+        "widget": {
+          "title": "Sign-ins, sign-outs and refusals",
+          "logsPanel": {
+            "filter": "resource.type=\"cloud_run_revision\" resource.labels.service_name=\"${SERVICE}\" jsonPayload.event!=\"tool_call\" jsonPayload.event:*",
+            "resourceNames": ["projects/${PROJECT_ID}"]
+          }
+        }
+      },
+      {
+        "xPos": 24, "yPos": 40, "width": 24, "height": 20,
+        "widget": {
+          "title": "Denied, failed and crashed tool calls",
+          "logsPanel": {
+            "filter": "resource.type=\"cloud_run_revision\" resource.labels.service_name=\"${SERVICE}\" jsonPayload.event=\"tool_call\" jsonPayload.outcome!=\"ok\"",
+            "resourceNames": ["projects/${PROJECT_ID}"]
+          }
+        }
+      },
+      {
+        "xPos": 0, "yPos": 60, "width": 48, "height": 20,
+        "widget": {
+          "title": "Every tool call",
+          "logsPanel": {
+            "filter": "resource.type=\"cloud_run_revision\" resource.labels.service_name=\"${SERVICE}\" jsonPayload.event=\"tool_call\"",
+            "resourceNames": ["projects/${PROJECT_ID}"]
+          }
+        }
+      },
+      {
+        "xPos": 0, "yPos": 80, "width": 48, "height": 8,
+        "widget": {
+          "title": "How to read this",
+          "text": {
+            "format": "MARKDOWN",
+            "content": "**Active users** counts SUNet IDs with at least one tool call in the period. **Denied** means the user asked for a job ID that isn't in their own data (someone else's, or a typo): the answer is the same either way, so nothing leaks, but many in a row from one user is worth a look (alert: *many denied job lookups*). **Security events**: `data_isolation` (another user's rows found in a user's file, dropped before answering: the nightly export is wrong), `token_reuse` (a used sign-in token came back: session ended), and crashed calls. Full sweep with SQL or `python -m sherlock_energy.audit_report`: see DEPLOY.md step 11."
+          }
+        }
+      }
+    ]
+  }
+}

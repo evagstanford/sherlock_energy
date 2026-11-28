@@ -29,7 +29,9 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/server_data.py` | Splits an export into one CSV per user + `meta.json`: the folder the Cloud Run server reads. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
 | `sherlock_energy/ratelimit.py` | Per-IP limits on the public sign-in endpoints of the remote server. |
-| `sherlock_energy/audit.py` | One structured log line per tool call (no script text). |
+| `sherlock_energy/audit.py` | One structured log line per tool call and sign-in event (no script text, no tokens). |
+| `sherlock_energy/audit_report.py` | Audit sweep: active users, every call, sign-ins, security findings. |
+| `AUDIT.md` | How the audit trail, dashboard, alerts and Cloud deployment fit together. |
 | `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project. |
 | `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
 | `tests/` | 80 tests (30 for sign-in, in `test_auth.py`); start of your test matrix. |
@@ -198,7 +200,7 @@ How the output file is found and which user runs it depends on Sherlock's setup;
 5. **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are guesses. Tune them with real job data.
 6. **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
 7. **Cluster comparison data.** Ask SRCC for an anonymized percentile file (format in `tools.py`, sample in `sample_data.CLUSTER_STATS`) and point `SHERLOCK_ENERGY_STATS` at it. Without it, the comparison says it's unavailable.
-8. **Logging.** Built (`audit.py`): one JSON line per tool call (user, tool, job ID, finding codes, energy). Pasted scripts are never logged, only their length and a short hash. Retention = the Cloud Logging bucket (30 days by default).
+8. **Logging and audit.** Built (`audit.py`): one JSON line per tool call (user, client, session, tool, job ID, outcome, finding codes, energy) and per sign-in event. Pasted scripts and tokens are never logged; scripts only by length and a short hash. `scripts/setup_audit.sh` keeps them a year, adds a dashboard and alerts; `audit_report.py` sweeps them (DEPLOY.md step 11).
 
 ## Adding a rule to the error catalog
 

@@ -312,17 +312,119 @@ Running and pending jobs aren't in it.
 PROJECT_ID=<project> bash scripts/check_deployment.sh      # REGION, SERVICE, BUCKET optional
 ```
 
-Audit log of tool calls (one JSON line each; pasted scripts are never logged):
+---
+
+## 11. Audit trail, dashboard and alerts
+
+The server writes one JSON log entry per tool call and per sign-in event
+(`sherlock_energy/audit.py` lists them all). Pasted scripts and tokens are never logged.
+By default Cloud Run keeps these for 30 days. This step does four things:
+
+- keeps them for a year
+- counts them as metrics
+- builds a dashboard
+- emails you when something looks wrong
+
+```bash
+PROJECT_ID=$PROJECT_ID ALERT_EMAIL=<you>@stanford.edu bash scripts/setup_audit.sh
+```
+
+It's safe to re-run. Options are at the top of the script:
+
+- `RETENTION_DAYS` (default 365)
+- `DATA_ACCESS_LOGS=1`: also log anyone other than the server reading the job-data bucket. It
+  changes the project's IAM audit settings.
+- `LINK_BIGQUERY=1`: a BigQuery view for Looker Studio
+
+Check with SRCC/University IT that a year of per-user activity logs fits Stanford's rules.
+
+**What it sets up**
+
+| Piece | Where |
+|---|---|
+| Log bucket `sherlock-audit`. It holds the audit events, the request lines for the sign-in pages (with browser IP addresses), and Google Cloud's own admin audit logs (IAM, secrets, deploys). | Logging → Log storage |
+| Metrics `sherlock_tool_calls` (by tool, user, outcome), `sherlock_auth_events`, `sherlock_security_events` | Logging → Log-based metrics |
+| Dashboard **Sherlock Energy audit**: active users, calls by tool and outcome, sign-ins, security events, live log panels | Monitoring → Dashboards |
+| Alert **security event**: fires at once on `data_isolation`, `token_reuse` or a crashed call | Monitoring → Alerting |
+| Alert **many denied job lookups**: one user asks for 20+ jobs that aren't theirs in an hour | Monitoring → Alerting |
+
+**Sweep from a terminal** (needs only `gcloud auth login`):
+
+```bash
+python -m sherlock_energy.audit_report --project $PROJECT_ID --days 30
+python -m sherlock_energy.audit_report --project $PROJECT_ID --days 90 --calls-csv calls.csv  # every call
+python -m sherlock_energy.audit_report --project $PROJECT_ID --bucket _Default     # before step 11
+```
+
+It prints:
+
+- active users (24 h / 7 d / 30 d)
+- calls by tool, outcome and user
+- sign-ins, refusals and sign-outs
+- denied lookups per user
+- a **Security** section
+
+It exits with code 2 if the Security section found anything.
+
+**How users are kept out of each other's data, and how to check it**
+
+- No tool takes a username. The SUNet ID comes only from the verified token.
+- Each lookup opens only `users/<that ID>.csv`, and drops any row whose `User` isn't them.
+  A dropped row is logged as `data_isolation` (CRITICAL). That would mean the nightly export
+  is wrong. Nothing would leak.
+- Someone else's job ID gets the same "No job found" answer as a made-up one. It's logged
+  with `outcome: "denied"`, so attempts at probing show up.
+- The sweep also flags any session seen with two users, and any per-user tool call
+  without a user. Both should always be 0.
+
+**SQL** (Logging → Log Analytics; pick the `sherlock-audit` bucket's `_AllLogs` view):
+
+```sql
+-- daily active users and calls
+SELECT DATE(timestamp) AS day,
+       COUNT(DISTINCT JSON_VALUE(json_payload.user)) AS active_users, COUNT(*) AS calls
+FROM `PROJECT_ID.global.sherlock-audit._AllLogs`
+WHERE JSON_VALUE(json_payload.event) = 'tool_call'
+GROUP BY day ORDER BY day DESC;
+
+-- every sign-in, sign-out and refusal
+SELECT timestamp, JSON_VALUE(json_payload.event) AS event, JSON_VALUE(json_payload.user) AS user,
+       JSON_VALUE(json_payload.client_name) AS app, JSON_VALUE(json_payload.reason) AS reason
+FROM `PROJECT_ID.global.sherlock-audit._AllLogs`
+WHERE JSON_VALUE(json_payload.event) IN
+      ('sign_in','cli_token_issued','sign_in_refused','sign_out','cli_token_revoked','token_reuse')
+ORDER BY timestamp DESC;
+
+-- one user's full history
+SELECT timestamp, JSON_VALUE(json_payload.event) AS event, JSON_VALUE(json_payload.tool) AS tool,
+       JSON_VALUE(json_payload.outcome) AS outcome, TO_JSON_STRING(json_payload.args) AS args
+FROM `PROJECT_ID.global.sherlock-audit._AllLogs`
+WHERE JSON_VALUE(json_payload.user) = 'jdoe'
+ORDER BY timestamp;
+```
+
+Quick look without any of this:
 
 ```bash
 gcloud logging read 'resource.labels.service_name="'$SERVICE'" AND jsonPayload.event="tool_call"' --limit 20
 ```
 
+`scripts/check_deployment.sh` reports step 11 too.
+
 ---
 
 ## Day-to-day operations
 
-**Deploy a code change:** re-run the step 7 command. Settings and secrets are kept.
+**Deploy a code change** (from the `sherlock_energy/` folder, on the code you want live):
+
+```bash
+gcloud run deploy "$SERVICE" --source . --region "$REGION"
+```
+
+This keeps the service's settings, secrets and data volume. Don't re-run the full step 7
+command once step 10 is done: its `--set-env-vars` replaces every setting, which puts
+`SHERLOCK_ENERGY_FAKE=1` back and drops `SHERLOCK_ENERGY_DATA_DIR`, so users would see
+sample data. Afterwards, `curl -s "$BASE_URL/health"` should say `ok`.
 
 **Change a setting** without rebuilding:
 
