@@ -21,6 +21,7 @@
 #SBATCH --time=02:00:00
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=8G
+#SBATCH --partition serc
 #SBATCH --output=sacct_pipeline_%j.log
 
 set -euo pipefail
@@ -37,6 +38,7 @@ END=$(date -u +%Y-%m-%d)
 CSV="$DATA_DIR/sacct_upto_${END}.csv"
 STATS="$DATA_DIR/sacct_upto_${END}_stats.json"
 SERVER_DIR="$DATA_DIR/server"
+mkdir -p -m 750 "$DATA_DIR"   # holds other users' job data: no world access
 cd "$REPO"
 python3 -m sherlock_energy.pipeline --out "$CSV" --end "$END" --server-dir "$SERVER_DIR" "$@"
 
