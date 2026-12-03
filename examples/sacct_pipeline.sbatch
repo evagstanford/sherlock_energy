@@ -59,6 +59,10 @@ if [[ -n "${GCS_DEST:-}" ]]; then
         export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$GCS_KEY_FILE
     fi
     DEST=${GCS_DEST%/}
+    # Drop resumable-upload trackers left by an interrupted earlier run: their GCS
+    # sessions expire, and resuming one fails with "bucket not found: 404" every night.
+    find "${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/surface_data/storage/tracker_files" \
+        -maxdepth 1 -name 'upload_TRACKER_*' -mmin +60 -delete 2>/dev/null || true
     # Mirror the server folder. Users with no jobs in the period lose their file.
     # meta.json goes last so the server's dates never run ahead of the user files.
     gcloud storage rsync --recursive --delete-unmatched-destination-objects \
