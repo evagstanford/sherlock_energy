@@ -254,7 +254,7 @@ mcp = create_server()
 #
 # "My job got OOM-killed, help me fix it"  WORKS via check_job.
 #   Consider: MaxRSS is sampled, so short spikes can be missed; multi-node
-#   jobs report per-task memory (README TODO 6).
+#   jobs report per-task memory (README "Open items" 6).
 #
 # "Summarize what I ran this week for my lab meeting"  WORKS via list_my_jobs +
 #   summarize_my_usage(days=7). Later: group by job name/project, and lab-level

@@ -1,4 +1,4 @@
-# sherlock-energy (starter code)
+# sherlock-energy
 
 Job efficiency and energy assistant for Stanford's Sherlock cluster.
 One core library, several ways to reach people:
@@ -34,8 +34,8 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `AUDIT.md` | How the audit trail, dashboard, alerts and Cloud deployment fit together. |
 | `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project. |
 | `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
-| `tests/` | 80 tests (30 for sign-in, in `test_auth.py`); start of your test matrix. |
-| `examples/` | A messy and a clean sbatch script. |
+| `tests/` | 122 tests (42 for sign-in, in `test_auth.py`). Run with `python -m pytest -q`. |
+| `examples/` | A messy and a clean sbatch script, plus the nightly sacct pipeline job (`sacct_pipeline.sbatch`, `.scrontab`). |
 
 ## Try it (anywhere, with sample data)
 
@@ -198,7 +198,7 @@ sh_energy summary "$SLURM_JOB_ID" >> "$JOB_OUTPUT_FILE"
 ```
 How the output file is found and which user runs it depends on Sherlock's setup; discuss with SRCC.
 
-## TODO before real use
+## Open items before wider rollout
 
 1. **Identity for remote use.** Built (`auth/`). Open items:
    - **Confirm with University IT** that every stanford.edu Google account's primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email; a functional or sponsored account whose address happened to equal someone's SUNet ID would see their jobs. Safer long-term: Stanford's own OIDC login (which returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup on the Google account ID.
