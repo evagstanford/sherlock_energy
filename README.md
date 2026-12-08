@@ -19,7 +19,7 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 |---|---|
 | `sherlock_energy/slurm.py` | Reads job data (`sacct`) and partitions (`sinfo`). Read-only. |
 | `sherlock_energy/checks.py` | Parses sbatch scripts, explains them in plain language, and runs the **error-catalog rules**. |
-| `sherlock_energy/energy.py` | Energy model. **Placeholder numbers: replace with the previous intern's model.** |
+| `sherlock_energy/energy.py` | Estimate model. Finished jobs use Slurm's measured `ConsumedEnergy`, pro-rated to the job's share of its node (`nodes.py`); this model covers what can't be measured: script estimates before a job runs, savings from right-sizing, and jobs with no measurement. Its power figures are still placeholders (see Open items 2). |
 | `sherlock_energy/tools.py` | The tools (script review, job check, usage summary + comparison with other users) and `job_end_summary()`. |
 | `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2), named after workflow steps. Also lists the planned tools and what to consider for each. |
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
