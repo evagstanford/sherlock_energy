@@ -9,6 +9,7 @@ import json
 import re
 import secrets
 import time
+from html import unescape as html_unescape
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import anyio
@@ -80,10 +81,10 @@ class Harness:
         assert r.status_code == 201, r.text
         return r.json()
 
-    async def authorize(self, c, client_id, **extra) -> tuple[httpx.Response, str]:
+    async def authorize(self, c, client_id, redirect=REDIRECT, **extra) -> tuple[httpx.Response, str]:
         verifier = secrets.token_urlsafe(48)
         challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip("=")
-        params = {"response_type": "code", "client_id": client_id, "redirect_uri": REDIRECT,
+        params = {"response_type": "code", "client_id": client_id, "redirect_uri": redirect,
                   "code_challenge": challenge, "code_challenge_method": "S256",
                   "state": "client-state-1", "resource": BASE + "/mcp", **extra}
         return await c.get("/authorize", params=params), verifier
@@ -105,9 +106,9 @@ class Harness:
         assert q["state"] == ["client-state-1"]
         return q["code"][0], verifier
 
-    async def token(self, c, client_id, code, verifier) -> httpx.Response:
+    async def token(self, c, client_id, code, verifier, redirect=REDIRECT) -> httpx.Response:
         return await c.post("/token", data={"grant_type": "authorization_code", "code": code,
-                                            "client_id": client_id, "redirect_uri": REDIRECT,
+                                            "client_id": client_id, "redirect_uri": redirect,
                                             "code_verifier": verifier})
 
     async def refresh(self, c, client_id, rt) -> httpx.Response:
@@ -530,3 +531,95 @@ async def test_cli_rejects_gmail_and_fake_tokens(h, c):
     r = await c.get("/oauth/google/callback", params={"code": "g", "state": state})
     assert r.status_code == 403 and "shk_" not in r.text
     assert (await call_tool(c, "shk_made-up", "describe_partitions", {})).status_code == 401
+
+
+# ---------------------------------------------------------------- Claude Code over SSH (loopback)
+
+LOOPBACK = "http://localhost:53682/callback"
+
+
+async def loopback_to_google(h, c, client_id, where=None) -> tuple[httpx.Response, str, str]:
+    """Consent page for a loopback client, optionally answering "where"; returns
+    (consent page, Google state, PKCE verifier)."""
+    r, verifier = await h.authorize(c, client_id, redirect=LOOPBACK)
+    page = await c.get(r.headers["location"])
+    assert page.status_code == 200, page.text           # loopback: consent page every time
+    form = dict(re.findall(r'name="(login|csrf)" value="([^"]+)"', page.text))
+    data = {**form, "action": "allow", **({"where": where} if where else {})}
+    r = await c.post("/oauth/consent", data=data)
+    assert r.status_code == 303, r.text
+    return page, parse_qs(urlparse(r.headers["location"]).query)["state"][0], verifier
+
+
+@run
+async def test_loopback_local_redirects_as_before(h, c):
+    client = await h.register(c, redirect=LOOPBACK, name="Claude Code")
+    page, state, verifier = await loopback_to_google(h, c, client["client_id"], where="local")
+    assert 'name="where" value="remote"' in page.text and 'href="/cli"' in page.text
+    r = await c.get("/oauth/google/callback", params={"code": "g", "state": state})
+    assert r.status_code == 302 and r.headers["location"].startswith(LOOPBACK)
+    code = parse_qs(urlparse(r.headers["location"]).query)["code"][0]
+    assert (await h.token(c, client["client_id"], code, verifier, redirect=LOOPBACK)).status_code == 200
+
+
+@run
+async def test_loopback_default_is_local(h, c):
+    client = await h.register(c, redirect=LOOPBACK)
+    _, state, _ = await loopback_to_google(h, c, client["client_id"])      # no answer sent
+    r = await c.get("/oauth/google/callback", params={"code": "g", "state": state})
+    assert r.status_code == 302 and r.headers["location"].startswith(LOOPBACK)
+
+
+@run
+async def test_loopback_remote_shows_url_to_paste(h, c):
+    client = await h.register(c, redirect=LOOPBACK, name="Claude Code")
+    _, state, verifier = await loopback_to_google(h, c, client["client_id"], where="remote")
+    r = await c.get("/oauth/google/callback", params={"code": "g", "state": state})
+    assert r.status_code == 200 and "Almost done" in r.text
+    url = html_unescape(re.search(r'<pre id="url">([^<]+)</pre>', r.text).group(1))
+    assert url.startswith(LOOPBACK)
+    q = parse_qs(urlparse(url).query)
+    assert q["state"] == ["client-state-1"]
+    # the pasted URL's code works once, like a redirect's
+    r2 = await h.token(c, client["client_id"], q["code"][0], verifier, redirect=LOOPBACK)
+    assert r2.status_code == 200, r2.text
+    assert (await h.token(c, client["client_id"], q["code"][0], verifier,
+                          redirect=LOOPBACK)).status_code == 400
+    # the page itself: not cached, no referrer, only its own nonce'd script runs
+    assert r.headers["cache-control"] == "no-store" and r.headers["referrer-policy"] == "no-referrer"
+    nonce = re.search(r"script-src 'nonce-([^']+)'", r.headers["content-security-policy"]).group(1)
+    assert f'<script nonce="{nonce}">' in r.text and 'href="/cli"' in r.text
+
+
+@run
+async def test_loopback_remote_cancel_shows_error_url(h, c):
+    client = await h.register(c, redirect=LOOPBACK)
+    _, state, _ = await loopback_to_google(h, c, client["client_id"], where="remote")
+    r = await c.get("/oauth/google/callback", params={"error": "access_denied", "state": state})
+    assert r.status_code == 200 and "cancelled" in r.text
+    assert "error=access_denied" in r.text and "code=" not in r.text
+
+
+@run
+async def test_loopback_always_asks_and_remembers_answer(h, c):
+    client = await h.register(c, redirect=LOOPBACK)
+    page, *_ = await loopback_to_google(h, c, client["client_id"], where="remote")
+    assert 'value="local" checked' in page.text                # first time: this computer
+    page, *_ = await loopback_to_google(h, c, client["client_id"], where="local")
+    assert 'value="remote" checked' in page.text               # approved, still asked; last answer kept
+    page, *_ = await loopback_to_google(h, c, client["client_id"])
+    assert 'value="local" checked' in page.text
+
+
+@run
+async def test_web_clients_ignore_where(h, c):
+    """claude.ai etc.: no question, and a forged where=remote changes nothing."""
+    client = await h.register(c)
+    r, _ = await h.authorize(c, client["client_id"])
+    page = await c.get(r.headers["location"])
+    assert 'name="where"' not in page.text and 'href="/cli"' not in page.text
+    form = dict(re.findall(r'name="(login|csrf)" value="([^"]+)"', page.text))
+    r = await c.post("/oauth/consent", data={**form, "action": "allow", "where": "remote"})
+    state = parse_qs(urlparse(r.headers["location"]).query)["state"][0]
+    r = await c.get("/oauth/google/callback", params={"code": "g", "state": state})
+    assert r.status_code == 302 and r.headers["location"].startswith(REDIRECT)

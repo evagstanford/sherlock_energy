@@ -21,6 +21,7 @@
 #SBATCH --time=02:00:00
 #SBATCH --cpus-per-task=1
 #SBATCH --mem=8G
+#SBATCH --partition serc
 #SBATCH --output=sacct_pipeline_%j.log
 
 set -euo pipefail
@@ -37,6 +38,7 @@ END=$(date -u +%Y-%m-%d)
 CSV="$DATA_DIR/sacct_upto_${END}.csv"
 STATS="$DATA_DIR/sacct_upto_${END}_stats.json"
 SERVER_DIR="$DATA_DIR/server"
+mkdir -p -m 750 "$DATA_DIR"   # holds other users' job data: no world access
 cd "$REPO"
 python3 -m sherlock_energy.pipeline --out "$CSV" --end "$END" --server-dir "$SERVER_DIR" "$@"
 
@@ -57,6 +59,10 @@ if [[ -n "${GCS_DEST:-}" ]]; then
         export CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE=$GCS_KEY_FILE
     fi
     DEST=${GCS_DEST%/}
+    # Drop resumable-upload trackers left by an interrupted earlier run: their GCS
+    # sessions expire, and resuming one fails with "bucket not found: 404" every night.
+    find "${CLOUDSDK_CONFIG:-$HOME/.config/gcloud}/surface_data/storage/tracker_files" \
+        -maxdepth 1 -name 'upload_TRACKER_*' -mmin +60 -delete 2>/dev/null || true
     # Mirror the server folder. Users with no jobs in the period lose their file.
     # meta.json goes last so the server's dates never run ahead of the user files.
     gcloud storage rsync --recursive --delete-unmatched-destination-objects \
