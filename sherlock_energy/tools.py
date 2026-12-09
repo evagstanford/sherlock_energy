@@ -22,7 +22,8 @@ from . import checks, energy, nodes, sample_data, slurm
 # When is something worth mentioning? Tune these with real data.
 LOW_EFFICIENCY = 0.5          # below 50% of what was requested
 FAILED_STATES = {"FAILED", "OUT_OF_MEMORY", "TIMEOUT", "NODE_FAIL", "PREEMPTED"}
-ADVICE_URL = "https://sherlock-assist.stanford.edu/job/{job_id}"   # placeholder
+# The deployed remote server (DEPLOY.md). /cli is where Sherlock users connect Claude Code to it.
+TOOL_URL = "https://stanford-sustainable-compute.stanford.edu"
 # Don't compare against a group so small that its percentiles describe individuals.
 MIN_USERS_FOR_COMPARISON = 20
 
@@ -457,8 +458,7 @@ def job_end_summary(job_id: str, user: str) -> str | None:
     e = job_energy_kwh(job)
     saving = suggest_alternatives(job_id, user)["estimated_saving_kwh"]
     head = f"──── Sherlock job efficiency (job {job.job_id}) ────"
-    # gives advice url link
     tail = [f"Energy:  ~{e['total_kwh']} kWh" + (f" (about {saving} kWh could be saved)" if saving else ""),
-            f"Advice:  {ADVICE_URL.format(job_id=job.job_id)}",
-            f"   or run:  sh_energy {job.job_id} --advice"]
+            f"Advice:  sh_energy {job.job_id} --advice",
+            f"   or ask Claude about this job: {TOOL_URL}/cli"]
     return "\n".join([head, *lines, *tail])
