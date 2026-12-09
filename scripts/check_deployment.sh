@@ -155,6 +155,22 @@ else
   warn "step 10b" "uploader service account missing"
 fi
 
+# Step 11: audit trail (scripts/setup_audit.sh)
+if $G logging buckets describe sherlock-audit --location=global >/dev/null 2>&1; then
+  days=$($G logging buckets describe sherlock-audit --location=global --format='value(retentionDays)')
+  pass "step 11" "audit log bucket exists, keeps $days days"
+  $G logging sinks describe sherlock-audit >/dev/null 2>&1 && pass "step 11" "audit sink routes entries to it" \
+    || fail "step 11" "audit bucket exists but no sherlock-audit sink feeds it"
+  n=$($G logging metrics list --filter='name~^sherlock_' --format='value(name)' | wc -l | tr -d ' ')
+  [[ "$n" == 3 ]] && pass "step 11" "3 audit metrics" || warn "step 11" "$n of 3 audit metrics (re-run setup_audit.sh)"
+  [[ -n "$($G monitoring dashboards list --filter='displayName="Sherlock Energy audit"' --format='value(name)')" ]] \
+    && pass "step 11" "audit dashboard exists" || warn "step 11" "no audit dashboard"
+  [[ -n "$($G alpha monitoring policies list --filter='displayName~"^Sherlock Energy"' --format='value(name)' 2>/dev/null)" ]] \
+    && pass "step 11" "security alerts set up" || warn "step 11" "no security alerts (setup_audit.sh with ALERT_EMAIL)"
+else
+  warn "step 11" "no audit trail yet: tool calls and sign-ins are kept 30 days only (run scripts/setup_audit.sh)"
+fi
+
 echo
 echo "Not checkable from here: Google Auth Platform audience (step 6, Console: Internal vs External),"
 echo "the scrontab entry on Sherlock (run 'scrontab -l' there), and a real sign-in (step 9)."

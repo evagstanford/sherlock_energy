@@ -25,12 +25,12 @@ Settings (environment):
 from __future__ import annotations
 
 import json
-import logging
 import os
 import time
 from collections import OrderedDict
 
-log = logging.getLogger("sherlock_energy.ratelimit")
+from . import audit
+
 
 # path prefix -> (requests allowed, per seconds). Generous for real users: a
 # full sign-in is ~1 register + 1 authorize + 2 consent + 1 callback + 1 token,
@@ -99,7 +99,8 @@ class RateLimitMiddleware:
         wait = self.allow(ip, endpoint, n, window)
         if not wait:
             return await self.app(scope, receive, send)
-        log.warning("rate limited ip=%s endpoint=%s", ip, endpoint)
+        audit.emit("rate_limited", "WARNING", f"rate limited ip={ip} endpoint={endpoint}",
+                   ip=ip, endpoint=endpoint)
         body = json.dumps({"error": "rate_limited",
                            "error_description": "Too many requests; try again later."}).encode()
         await send({"type": "http.response.start", "status": 429, "headers": [

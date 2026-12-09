@@ -13,3 +13,6 @@ sacct_pipeline_*.log
 
 # Local MCP config: machine paths and the Sherlock user to answer as
 .mcp.json
+
+# macOS
+.DS_Store

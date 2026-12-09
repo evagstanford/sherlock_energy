@@ -1,4 +1,4 @@
-# sherlock-energy (starter code)
+# sherlock-energy
 
 Job efficiency and energy assistant for Stanford's Sherlock cluster.
 One core library, several ways to reach people:
@@ -19,7 +19,7 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 |---|---|
 | `sherlock_energy/slurm.py` | Reads job data (`sacct`) and partitions (`sinfo`). Read-only. |
 | `sherlock_energy/checks.py` | Parses sbatch scripts, explains them in plain language, and runs the **error-catalog rules**. |
-| `sherlock_energy/energy.py` | Energy model. **Placeholder numbers: replace with the previous intern's model.** |
+| `sherlock_energy/energy.py` | Estimate model. Finished jobs use Slurm's measured `ConsumedEnergy`, pro-rated to the job's share of its node (`nodes.py`); this model covers what can't be measured: script estimates before a job runs, savings from right-sizing, and jobs with no measurement. Its power figures are still placeholders (see Open items 2). |
 | `sherlock_energy/tools.py` | The tools (script review, job check, usage summary + comparison with other users) and `job_end_summary()`. |
 | `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2), named after workflow steps. Also lists the planned tools and what to consider for each. |
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
@@ -29,11 +29,13 @@ Every channel calls the same functions in `tools.py`, so they all give the same 
 | `sherlock_energy/server_data.py` | Splits an export into one CSV per user + `meta.json`: the folder the Cloud Run server reads. |
 | `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
 | `sherlock_energy/ratelimit.py` | Per-IP limits on the public sign-in endpoints of the remote server. |
-| `sherlock_energy/audit.py` | One structured log line per tool call (no script text). |
+| `sherlock_energy/audit.py` | One structured log line per tool call and sign-in event (no script text, no tokens). |
+| `sherlock_energy/audit_report.py` | Audit sweep: active users, every call, sign-ins, security findings. |
+| `AUDIT.md` | How the audit trail, dashboard, alerts and Cloud deployment fit together. |
 | `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project. |
 | `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
-| `tests/` | 80 tests (30 for sign-in, in `test_auth.py`); start of your test matrix. |
-| `examples/` | A messy and a clean sbatch script. |
+| `tests/` | 122 tests (42 for sign-in, in `test_auth.py`). Run with `python -m pytest -q`. |
+| `examples/` | A messy and a clean sbatch script, plus the nightly sacct pipeline job (`sacct_pipeline.sbatch`, `.scrontab`). |
 
 ## Try it (anywhere, with sample data)
 
@@ -196,7 +198,7 @@ sh_energy summary "$SLURM_JOB_ID" >> "$JOB_OUTPUT_FILE"
 ```
 How the output file is found and which user runs it depends on Sherlock's setup; discuss with SRCC.
 
-## TODO before real use
+## Open items before wider rollout
 
 1. **Identity for remote use.** Built (`auth/`). Open items:
    - **Confirm with University IT** that every stanford.edu Google account's primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email; a functional or sponsored account whose address happened to equal someone's SUNet ID would see their jobs. Safer long-term: Stanford's own OIDC login (which returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup on the Google account ID.
@@ -209,7 +211,7 @@ How the output file is found and which user runs it depends on Sherlock's setup;
 5. **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are guesses. Tune them with real job data.
 6. **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
 7. **Cluster comparison data.** Ask SRCC for an anonymized percentile file (format in `tools.py`, sample in `sample_data.CLUSTER_STATS`) and point `SHERLOCK_ENERGY_STATS` at it. Without it, the comparison says it's unavailable.
-8. **Logging.** Built (`audit.py`): one JSON line per tool call (user, tool, job ID, finding codes, energy). Pasted scripts are never logged, only their length and a short hash. Retention = the Cloud Logging bucket (30 days by default).
+8. **Logging and audit.** Built (`audit.py`): one JSON line per tool call (user, client, session, tool, job ID, outcome, finding codes, energy) and per sign-in event. Pasted scripts and tokens are never logged; scripts only by length and a short hash. `scripts/setup_audit.sh` keeps them a year, adds a dashboard and alerts; `audit_report.py` sweeps them (DEPLOY.md step 11).
 
 ## Adding a rule to the error catalog
 

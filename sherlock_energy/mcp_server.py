@@ -94,19 +94,35 @@ def signed_in_user() -> str:
     return token.subject
 
 
-def _safe(fn, *args, **kwargs) -> dict:
-    """Turn expected errors into a clear message for the AI instead of a crash."""
-    try:
-        return fn(*args, **kwargs)
-    except (tools.NotYourJob, ValueError) as e:
-        return {"error": str(e)}
+def _auth_context() -> dict:
+    """Which client app and session the current request came through, for the audit line.
+    Lets a sweep tie each call to its sign-in, and spot one session used from many apps."""
+    token = get_access_token()
+    if token is None:
+        return {}
+    claims = token.claims or {}
+    return {"client": token.client_id, "via": "cli" if claims.get("cli") else "oauth",
+            "session": claims.get("sid")}
 
 
 def _audited(tool: str, user: str | None, log_args: dict, fn, *args) -> dict:
-    """Run a tool and write one audit line (see audit.py). Never logs script text."""
+    """Run a tool and write exactly one audit line (see audit.py), whatever happens.
+    Expected errors become a clear message for the AI instead of a crash.
+    Never logs script text."""
     started = time.monotonic()
-    result = _safe(fn, *args)
-    audit.tool_call(tool, user, log_args, result, started)
+    auth = _auth_context()
+    try:
+        result = fn(*args)
+        outcome = "ok"
+    except tools.NotYourJob as e:      # someone else's job, or no such job: same answer
+        result, outcome = {"error": str(e)}, "denied"
+    except ValueError as e:
+        result, outcome = {"error": str(e)}, "error"
+    except Exception as e:
+        audit.tool_call(tool, user, log_args, {"error": f"{type(e).__name__}: {e}"}, started,
+                        outcome="crash", auth=auth)
+        raise
+    audit.tool_call(tool, user, log_args, result, started, outcome=outcome, auth=auth)
     return result
 
 
@@ -169,7 +185,8 @@ def create_server(*, auth_provider=None, auth_settings=None) -> MCPServer:
         """Call when choosing or checking a partition for a job. Lists Sherlock
         partitions and their limits (max time, memory per node, cores per node,
         whether they have GPUs, whether jobs can be preempted)."""
-        return _audited("describe_partitions", None, {}, tools.get_partitions)
+        who = user() if auth_provider is not None else None   # logged so active-user counts include it
+        return _audited("describe_partitions", who, {}, tools.get_partitions)
 
     if auth_provider is not None:
         server.custom_route("/oauth/consent", methods=["GET", "POST"])(auth_provider.consent_page)
@@ -237,7 +254,7 @@ mcp = create_server()
 #
 # "My job got OOM-killed, help me fix it"  WORKS via check_job.
 #   Consider: MaxRSS is sampled, so short spikes can be missed; multi-node
-#   jobs report per-task memory (README TODO 6).
+#   jobs report per-task memory (README "Open items" 6).
 #
 # "Summarize what I ran this week for my lab meeting"  WORKS via list_my_jobs +
 #   summarize_my_usage(days=7). Later: group by job name/project, and lab-level
@@ -267,7 +284,8 @@ def main() -> None:
         return
 
     import logging
-    # stdout -> Cloud Logging. Sign-ins, refusals and token reuse are logged by auth/.
+    # stdout -> Cloud Logging (plain text: server and SDK messages). Audit events
+    # (tool calls, sign-ins, refusals, token reuse) are JSON lines on stderr: audit.py.
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
 
     from .auth.config import auth_configured

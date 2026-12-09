@@ -348,10 +348,13 @@ def _data_user_jobs(path: str, mtime: float, user: str) -> tuple[tuple[Job, ...]
     (array task 42628253_6 is also job 42628301). Rows are dropped after parsing:
     a heavy user's month can be 100k+ jobs, and Cloud Run memory is small."""
     raw_ids: dict[str, str] = {}
+    foreign = 0
 
     def rows(fh):
+        nonlocal foreign
         for r in csv.DictReader(fh):
-            if r.get("User") != user:
+            if r.get("User") != user:   # never returned; a non-zero count means the export is wrong
+                foreign += 1
                 continue
             if r.get("JobIDRaw") and r["JobIDRaw"] != r["JobID"]:
                 raw_ids[r["JobIDRaw"]] = r["JobID"].split(".")[0]
@@ -359,6 +362,11 @@ def _data_user_jobs(path: str, mtime: float, user: str) -> tuple[tuple[Job, ...]
 
     with open(path, newline="") as fh:
         jobs = tuple(csv_jobs(rows(fh)))
+    if foreign:
+        from . import audit
+        audit.emit("data_isolation", "CRITICAL",
+                   f"{foreign} rows of other users in {os.path.basename(path)}; dropped, not returned",
+                   user=user, foreign_rows=foreign, file=os.path.basename(path))
     return jobs, raw_ids
 
 
