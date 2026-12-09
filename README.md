@@ -183,7 +183,15 @@ How users connect:
   in with Stanford, and paste the one command it shows into the terminal. Lasts 30 days.
 - **Claude Code on your own computer:** `claude mcp add --transport http sherlock-energy https://stanford-sustainable-compute.stanford.edu/mcp`,
   then `/mcp` → Authenticate.
-- **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → `https://stanford-sustainable-compute.stanford.edu/mcp`.
+- **claude.ai / Claude Desktop, personal plan (Pro, Max):** Settings → Connectors → Add custom connector →
+  `https://stanford-sustainable-compute.stanford.edu/mcp`, then Connect and sign in with Stanford.
+- **claude.ai / Claude Desktop, organization plan (Team, Enterprise):** members can't add custom connectors
+  (claude.ai says to ask your organization). An Owner adds it once for everyone:
+  Organization settings → Connectors → Add → Custom → Web, URL `https://stanford-sustainable-compute.stanford.edu/mcp`,
+  sign-in method **OAuth**. Each member then goes to Customize → Connectors, finds it, and clicks Connect to
+  sign in with their own Stanford account.
+  **Don't use Auto-connect or an API key for this connector.** Both give everyone one shared sign-in, so every
+  member would see the jobs of whoever authorized it. With OAuth, each person signs in and sees only their own jobs.
 
 If someone on Sherlock uses `/mcp` → Authenticate anyway, the sign-in page asks where Claude Code
 is running. If they pick "another machine over SSH", the last page shows the URL to paste back
