@@ -313,17 +313,31 @@ audit sweep. Re-run both to refresh this table; they only read.
 | Keeping audit logs a year (`RETENTION_DAYS=365`) | **Pending**: confirm with SRCC / University IT |
 | `DATA_ACCESS_LOGS=1` | Off until the above are settled |
 | Uploader service account roles | **WARN**: it has project-wide `storage.admin`. It only needs to write to the data bucket. Grant `roles/storage.objectAdmin` on that bucket alone, then remove the project-wide role. |
-| `token_reuse` alerts for one user | **Open**: see below |
+| `token_reuse` alerts for one user | **Known false positive**: see below |
 
-**Known issue: false `token_reuse` alarms.** Every few days, one user's session is ended with a
-burst of 3–4 `token_reuse` events within a second. In each burst, an app swapped its refresh
-token for a new one, and about 90 seconds later several Claude Code processes (user agent
-`node`/`undici`) sent the old token. That's what several Claude Code windows sharing one sign-in
-look like, not theft. But reuse after `REUSE_GRACE` (30 s, `auth/provider.py`) ends the session.
-So the user is signed out, and a CRITICAL alert email goes out each time. Options: accept the
-previous refresh token for longer (minutes, not seconds), or have the sweep and alert ignore
-bursts from one session within a few seconds. Either one weakens theft detection slightly, so
-decide before changing it.
+**Known issue: false `token_reuse` alarms (one user, checked 2026-12-09).** All 10 `token_reuse`
+entries so far belong to one user, in three bursts of 3–4 within a second (Dec 3, Dec 4, Dec 9).
+Each burst was checked in the request logs:
+
+- every request came from Claude Code (user agent `node` / `undici`), the app that user signs in with;
+- the old refresh token came back from the same network address as the last good refresh
+  (Dec 3, Dec 9), or from another address that user signs in from normally (Dec 4);
+- the token came back 93 s, 22 min and 17.5 h after it was replaced, so it was held by a
+  Claude Code process, not retried over the network;
+- on Dec 4 the user signed in again 5 s later and carried on.
+
+This matches several Claude Code processes sharing one sign-in. One swaps the refresh token,
+and the others later send the old one. It doesn't match theft. The server still does what it
+should with a reused token (`REUSE_GRACE` = 30 s, `auth/provider.py`): it ends the session,
+which signs the user out, and the security alert fires. Confirm with the user that they run
+several Claude Code windows.
+
+**Current choice: leave the behaviour as it is.** The cost is an occasional re-sign-in and an
+alert worth a quick check against the pattern above. The alternative, if alarms become frequent:
+when the *previous* refresh token comes back, refuse it but don't end the session. The stale
+process signs in again, and the active one keeps working. The trade-off: if an attacker used a
+stolen token *first*, the real user's later request would no longer end the attacker's session.
+A longer grace period doesn't help, because tokens came back up to 17.5 hours later.
 
 Until SRCC approves, the server can go back to sample data without losing any setup:
 
