@@ -9,6 +9,7 @@ pieces fit together.
 - [How users are kept out of each other's data](#how-users-are-kept-out-of-each-others-data)
 - [Reviewing usage](#reviewing-usage): dashboard, alerts, terminal sweep, SQL
 - [How the code reaches Google Cloud](#how-the-code-reaches-google-cloud)
+- [Running it long-term](#running-it-long-term): alert address, who can read the log, retention lock
 - [Status and open approvals](#status-and-open-approvals)
 - [Files](#files)
 
@@ -100,6 +101,7 @@ All of this is created by one script, `scripts/setup_audit.sh`. It's safe to re-
    │
    ├─ sink "sherlock-audit" ──► log bucket "sherlock-audit"  (RETENTION_DAYS, Log Analytics / SQL)
    │                             also gets: sign-in page request logs (IP addresses),
+   │                             /mcp requests refused with an error (bad or expired token),
    │                             Google Cloud admin audit logs (IAM, secrets, deploys)
    │
    └─ log-based metrics ──► Cloud Monitoring ──► dashboard "Sherlock Energy audit"
@@ -149,9 +151,11 @@ Created only when `ALERT_EMAIL` is set:
 
 ### Terminal sweep
 
-`sherlock_energy/audit_report.py` needs only `gcloud auth login`. Run it from the repo folder:
+`sherlock_energy/audit_report.py` needs only `gcloud auth login`. Run it from the repo folder,
+with your real project ID in `$PROJECT_ID`:
 
 ```bash
+PROJECT_ID=$(gcloud config get-value project)     # or set it by hand
 python3 -m sherlock_energy.audit_report --project $PROJECT_ID --days 30
 python3 -m sherlock_energy.audit_report --project $PROJECT_ID --days 90 --calls-csv calls.csv
 python3 -m sherlock_energy.audit_report --project $PROJECT_ID --bucket _Default   # before setup_audit.sh
@@ -164,10 +168,15 @@ It prints:
 - calls by tool, outcome and user, with each user's first-seen time
 - sign-ins, refusals with reasons, sign-outs, rate-limited IPs
 - denied lookups per user
+- **rejected /mcp requests**, by status and IP address. These are requests Cloud Run turned away
+  (bad, expired or forged sign-in token) before any tool ran, so the server itself never logs
+  them. 401s are routine: an app's 15-minute token expires and it gets a new one. Hundreds from
+  one address, or many 403s, are worth a look.
 - a **Security** section
 
 It exits with **code 2** if the Security section found anything, so a scheduled run can alert
-on it. `--calls-csv` writes every tool call to a spreadsheet, for a records request or a review.
+on it, and **code 1** if it can't read the logs. In that case it prints gcloud's own message
+and a hint. The most common one is an expired gcloud sign-in, fixed with `gcloud auth login`. `--calls-csv` writes every tool call to a spreadsheet, for a records request or a review.
 
 ### SQL
 
@@ -263,19 +272,72 @@ Two tips:
 
 ---
 
+## Running it long-term
+
+The code and setup script record everything. Three decisions about running it are left to
+whoever owns the Google Cloud project, with SRCC and University IT. Make them before wider rollout.
+
+1. **Send alerts to a group, not a person.** `ALERT_EMAIL` takes one address. Use a team or SRCC
+   mailing list, so alerts still reach someone when people move on. Re-run
+   `RETENTION_DAYS=30 ALERT_EMAIL=<list>@stanford.edu PROJECT_ID=$PROJECT_ID bash scripts/setup_audit.sh`
+   to add it (keep `RETENTION_DAYS` at the agreed value: the script's default is 365), then remove the old channel under Monitoring → Alerting → Edit notification channels.
+2. **Decide who can read the audit log, and limit access to them.** It records which researchers
+   used the tool, when, and from which IP address. Anyone with a project-wide role that can read
+   logs (Owner, Editor, Viewer, Logs Viewer and similar) may be able to read it. Check IAM &
+   Admin → IAM, list the people who should have access, ask SRCC/IT to approve the list along
+   with the retention period, and remove those roles from everyone else.
+3. **Lock the retention period once it's decided.** Until then, any project Owner can shorten
+   it or delete the `sherlock-audit` bucket. Those changes are themselves logged, but a locked
+   bucket can't be shortened or deleted at all:
+   ```bash
+   gcloud logging buckets update sherlock-audit --location=global --retention-days=<agreed> --project=$PROJECT_ID
+   gcloud logging buckets update sherlock-audit --location=global --locked --project=$PROJECT_ID   # can't be undone
+   ```
+   Lock only after SRCC/IT agree the number: a locked bucket can't be shortened, even by mistake.
+
+---
+
 ## Status and open approvals
 
-As of 2026-11-28:
+Checked 2026-12-08 with `scripts/check_deployment.sh` (every step PASS, one WARN below) and an
+audit sweep. Re-run both to refresh this table; they only read.
 
 | Item | State |
 |---|---|
-| Server on Cloud Run, Stanford sign-in, real data mounted | Live: DEPLOY.md steps 1–10 pass |
-| Audit logging code (this page) | Written and tested (116 tests). Live after the next deploy. |
-| Audit bucket, metrics, dashboard, alerts | Run `setup_audit.sh` with `RETENTION_DAYS=30` |
-| Nightly export from Sherlock | Stopped: last export was 2026-11-10. **Leave it until SRCC approves.** |
+| Server on Cloud Run, Stanford sign-in, real data mounted | **Live** at `https://stanford-sustainable-compute.stanford.edu` (DEPLOY.md steps 1–10 pass) |
+| Audit logging code (this page) | **Live** (124 tests). Entries since 2026-11-30. |
+| Audit bucket, sink, metrics, dashboard, alerts | **Set up**: bucket keeps 30 days |
+| Rejected `/mcp` requests kept in the audit bucket | **To do**: re-run `RETENTION_DAYS=30 PROJECT_ID=$PROJECT_ID ALERT_EMAIL=<current address> bash scripts/setup_audit.sh` to add them to the sink. Always pass `RETENTION_DAYS`: the script's default is 365. |
+| Nightly export from Sherlock | **Running**: last export 2026-12-08, jobs up to 2026-12-07 |
 | SRCC approval of the cluster-wide `sacct` export to Google Cloud | **Pending**: see DEPLOY.md "Before real users" |
 | Keeping audit logs a year (`RETENTION_DAYS=365`) | **Pending**: confirm with SRCC / University IT |
 | `DATA_ACCESS_LOGS=1` | Off until the above are settled |
+| Uploader service account roles | **WARN**: it has project-wide `storage.admin`. It only needs to write to the data bucket. Grant `roles/storage.objectAdmin` on that bucket alone, then remove the project-wide role. |
+| `token_reuse` alerts for one user | **Known false positive**: see below |
+
+**Known issue: false `token_reuse` alarms (one user, checked 2026-12-09).** All 10 `token_reuse`
+entries so far belong to one user, in three bursts of 3–4 within a second (Dec 3, Dec 4, Dec 9).
+Each burst was checked in the request logs:
+
+- every request came from Claude Code (user agent `node` / `undici`), the app that user signs in with;
+- the old refresh token came back from the same network address as the last good refresh
+  (Dec 3, Dec 9), or from another address that user signs in from normally (Dec 4);
+- the token came back 93 s, 22 min and 17.5 h after it was replaced, so it was held by a
+  Claude Code process, not retried over the network;
+- on Dec 4 the user signed in again 5 s later and carried on.
+
+This matches several Claude Code processes sharing one sign-in. One swaps the refresh token,
+and the others later send the old one. It doesn't match theft. The server still does what it
+should with a reused token (`REUSE_GRACE` = 30 s, `auth/provider.py`): it ends the session,
+which signs the user out, and the security alert fires. Confirm with the user that they run
+several Claude Code windows.
+
+**Current choice: leave the behaviour as it is.** The cost is an occasional re-sign-in and an
+alert worth a quick check against the pattern above. The alternative, if alarms become frequent:
+when the *previous* refresh token comes back, refuse it but don't end the session. The stale
+process signs in again, and the active one keeps working. The trade-off: if an attacker used a
+stolen token *first*, the real user's later request would no longer end the attacker's session.
+A longer grace period doesn't help, because tokens came back up to 17.5 hours later.
 
 Until SRCC approves, the server can go back to sample data without losing any setup:
 

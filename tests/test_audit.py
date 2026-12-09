@@ -174,3 +174,37 @@ def test_sweep_reads_file_and_writes_call_csv(tmp_path, capsys):
     (row,) = list(csv.DictReader(open(out)))
     assert row["user"] == "jdoe" and row["tool"] == "check_job" and row["energy_kwh"] == "2.5"
     assert json.loads(row["args"]) == {"job_id": "4417"}
+
+
+def test_sweep_counts_rejected_mcp_requests():
+    """/mcp requests Cloud Run answered with an error (bad or expired token) are
+    reported, but aren't security findings: 401s are routine token refreshes."""
+    raw = [_entry("2026-11-28T09:00:00Z", event="tool_call", tool="check_job", user="jdoe", outcome="ok")] + [
+        {"timestamp": f"2026-11-28T09:0{i}:00Z",
+         "httpRequest": {"status": 401 if i < 3 else 403, "remoteIp": "203.0.113.7",
+                         "requestUrl": "https://example.org/mcp"}} for i in range(4)]
+    s = audit_report.summarise(audit_report.normalise(raw))
+    assert s["calls"] == 1
+    assert s["rejected_requests"] == {"total": 4, "by_status": {401: 3, 403: 1}, "by_ip": [("203.0.113.7", 4)]}
+    assert s["security_findings"] == 0
+    assert "REJECTED /mcp REQUESTS   4" in audit_report.render(s)
+
+
+def test_sweep_explains_gcloud_failure(monkeypatch, capsys):
+    """A failed gcloud read prints gcloud's own message and a hint, not a traceback."""
+    import subprocess
+
+    def fail(cmd, **kw):
+        raise subprocess.CalledProcessError(
+            1, cmd, stderr="ERROR: There was a problem refreshing your current auth tokens. "
+                           "Please run:\n\n  $ gcloud auth login")
+    monkeypatch.setattr(audit_report.subprocess, "run", fail)
+    assert audit_report.main(["--project", "my-project"]) == 1
+    err = capsys.readouterr().err
+    assert "refreshing your current auth tokens" in err and "Sign in again: gcloud auth login" in err
+
+    def missing(cmd, **kw):
+        raise FileNotFoundError("gcloud")
+    monkeypatch.setattr(audit_report.subprocess, "run", missing)
+    assert audit_report.main(["--project", "my-project"]) == 1
+    assert "gcloud isn't installed" in capsys.readouterr().err
