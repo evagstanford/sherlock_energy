@@ -44,10 +44,13 @@ else
 fi
 
 # What's copied there: our audit events, Cloud Run's request lines for the sign-in
-# pages (they carry the browser's IP address), and Google Cloud's own audit logs
-# (who changed IAM, secrets, the service; data reads if DATA_ACCESS_LOGS=1).
+# pages (they carry the browser's IP address), /mcp requests turned away with an
+# error (bad, expired or forged token: refused before our code runs, so only
+# Cloud Run sees them), and Google Cloud's own audit logs (who changed IAM,
+# secrets, the service; data reads if DATA_ACCESS_LOGS=1).
 SINK_FILTER="($RUN AND jsonPayload.event:*)
  OR ($RUN AND logName:\"run.googleapis.com%2Frequests\" AND (httpRequest.requestUrl:\"/oauth/\" OR httpRequest.requestUrl:\"/cli\" OR httpRequest.requestUrl:\"/authorize\" OR httpRequest.requestUrl:\"/token\" OR httpRequest.requestUrl:\"/register\" OR httpRequest.requestUrl:\"/revoke\"))
+ OR ($RUN AND logName:\"run.googleapis.com%2Frequests\" AND httpRequest.requestUrl:\"/mcp\" AND httpRequest.status>=400)
  OR logName:\"cloudaudit.googleapis.com\""
 DEST="logging.googleapis.com/projects/$PROJECT_ID/locations/global/buckets/$LOG_BUCKET"
 say "Log sink '$LOG_BUCKET' -> bucket"

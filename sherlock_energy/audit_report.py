@@ -15,8 +15,13 @@ or from a file saved earlier, and prints a report.
   # offline: a saved `gcloud logging read --format=json` dump
   python -m sherlock_energy.audit_report --file logs.json
 
+With --project, it also reads Cloud Run's request log for /mcp calls the
+server turned away (bad, expired or forged sign-in token), which never reach
+the server's own code. Use your project ID, e.g. PROJECT_ID=$(gcloud config
+get-value project).
+
 Exit status is 2 when the Security section has findings, so a scheduled
-sweep can alert on it.
+sweep can alert on it, and 1 when the logs can't be read.
 """
 
 from __future__ import annotations
@@ -33,16 +38,40 @@ SIGN_IN_EVENTS = ("sign_in", "cli_token_issued")
 # A user asking for this many jobs that aren't theirs in the period is worth a look.
 DENIED_THRESHOLD = 10
 IDENTITY_TOOLS = ("check_job", "list_my_jobs", "summarize_my_usage")
+# Cloud Run's own line for each HTTP request (status, URL, client IP).
+REQUEST_LOG = 'logName:"run.googleapis.com%2Frequests"'
+
+
+class LogReadError(Exception):
+    pass
 
 
 def gcloud_read(project: str, days: int, service: str, bucket: str | None, location: str) -> list[dict]:
+    # Our audit events, plus /mcp requests Cloud Run answered with an error:
+    # those with a bad or expired token are turned away before our code runs.
     filt = (f'resource.type="cloud_run_revision" AND resource.labels.service_name="{service}" '
-            f'AND jsonPayload.event:*')
+            f'AND (jsonPayload.event:* OR ({REQUEST_LOG} AND httpRequest.requestUrl:"/mcp" '
+            f'AND httpRequest.status>=400))')
     cmd = ["gcloud", "logging", "read", filt, f"--project={project}", f"--freshness={days}d",
            "--format=json", "--order=asc"]
     if bucket and bucket != "_Default":
         cmd += [f"--bucket={bucket}", f"--location={location}", "--view=_AllLogs"]
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    try:
+        out = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
+    except FileNotFoundError:
+        raise LogReadError("gcloud isn't installed or isn't on PATH: "
+                           "https://cloud.google.com/sdk/docs/install") from None
+    except subprocess.CalledProcessError as e:
+        msg = (e.stderr or "").strip() or f"gcloud exited with status {e.returncode}"
+        hints = []
+        if "auth login" in msg or "credentials" in msg.lower():
+            hints.append("Sign in again: gcloud auth login")
+        if "NOT_FOUND" in msg and bucket and bucket != "_Default":
+            hints.append(f"No '{bucket}' log bucket yet? Run scripts/setup_audit.sh, "
+                         "or read Cloud Run's own logs with --bucket _Default")
+        if "PERMISSION_DENIED" in msg or "does not have permission" in msg:
+            hints.append(f"Check the project ID ({project}) and that your account can read its logs")
+        raise LogReadError("\n".join([f"Couldn't read the logs with gcloud:\n{msg}", *hints])) from None
     return json.loads(out or "[]")
 
 
@@ -50,6 +79,11 @@ def normalise(raw) -> list[dict]:
     """gcloud entries ({timestamp, jsonPayload}) or bare audit lines -> flat dicts with 'ts'."""
     out = []
     for e in raw:
+        r = e.get("httpRequest")
+        if isinstance(r, dict) and "jsonPayload" not in e:   # a /mcp request Cloud Run refused
+            out.append({"event": "mcp_rejected", "status": r.get("status"), "ip": r.get("remoteIp"),
+                        "ts": e.get("timestamp") or e.get("receiveTimestamp")})
+            continue
         p = e.get("jsonPayload", e)
         if not isinstance(p, dict) or "event" not in p:
             continue
@@ -120,6 +154,11 @@ def summarise(entries: list[dict], now: datetime | None = None) -> dict:
             "rate_limited": collections.Counter(e.get("ip") for e in by["rate_limited"]).most_common(10),
         },
         "denied_by_user": dict(denied.most_common()),
+        "rejected_requests": {
+            "total": len(by["mcp_rejected"]),
+            "by_status": dict(collections.Counter(e.get("status") for e in by["mcp_rejected"]).most_common()),
+            "by_ip": collections.Counter(e.get("ip") for e in by["mcp_rejected"]).most_common(10),
+        },
         "security": security,
         "security_findings": sum(len(v) for v in security.values()),
     }
@@ -161,6 +200,15 @@ def render(s: dict) -> str:
             L.append(f"    {u:<20}{n:>5}" + ("   <-- review" if n >= DENIED_THRESHOLD else ""))
     else:
         L.append("    none")
+    L.append("")
+    rj = s["rejected_requests"]
+    L.append(f"REJECTED /mcp REQUESTS   {rj['total']}   (turned away before any tool ran)")
+    if rj["total"]:
+        L.append("  by status: " + ", ".join(f"{k} x{v}" for k, v in rj["by_status"].items()))
+        L.append("  401s are routine: an app's 15-minute token expires and it refreshes. Hundreds")
+        L.append("  from one address, or many 403s, is worth a look. Top addresses:")
+        for ip, n in rj["by_ip"]:
+            L.append(f"    {ip or '-':<20}{n:>7}")
     L.append("")
     sec = s["security"]
     L.append(f"SECURITY       {s['security_findings']} finding(s)")
@@ -217,7 +265,11 @@ def main(argv: list[str] | None = None) -> int:
             text = fh.read().strip()
         raw = json.loads(text) if text.startswith("[") else [json.loads(l) for l in text.splitlines() if l.strip()]
     else:
-        raw = gcloud_read(a.project, a.days, a.service, a.bucket, a.location)
+        try:
+            raw = gcloud_read(a.project, a.days, a.service, a.bucket, a.location)
+        except LogReadError as e:
+            print(e, file=sys.stderr)
+            return 1
     entries = normalise(raw)
     entries.sort(key=lambda e: str(e["ts"]))
     s = summarise(entries)
