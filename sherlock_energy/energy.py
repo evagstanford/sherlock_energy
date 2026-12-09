@@ -1,17 +1,19 @@
-"""Energy estimates.
+"""Energy estimates, for what Slurm hasn't measured.
 
-!! PLACEHOLDER MODEL !!  Replace the numbers in POWER (and, if needed, the
-formula in estimate_kwh) with the previous intern's method and measured
-Sherlock values. Everything else in the package calls only estimate_kwh(),
-so swapping the model here updates every channel at once.
+Finished jobs use measured energy: Slurm's ConsumedEnergy, pro-rated to the
+job's share of its node (tools.job_energy_kwh(), nodes.py). This model covers
+the rest: a script's energy before it runs, the saving from right-sizing a
+job, and the few finished jobs with no measurement.
 
 How it works: energy is attributed to what the job ALLOCATED, because
 allocated-but-idle hardware still draws power and can't run anyone else's
 work. Busy hardware draws full power; idle allocated hardware draws an
 "idle fraction" of it.
 
-Prefer measured energy (Slurm's ConsumedEnergy) when Sherlock records it;
-see tools.job_energy_kwh().
+The figures in POWER are approximate until Sherlock's real CPU/GPU power
+figures and PUE are in (README "Open items" 2). Everything else in the
+package calls only estimate_kwh(), so updating POWER here updates every
+channel at once.
 """
 
 from __future__ import annotations
@@ -69,5 +71,5 @@ def estimate_kwh(
         "gpu_kwh": kwh(gpu_total_w),
         "memory_kwh": kwh(mem_w),
         "co2_kg": round(total * p["carbon_kg_per_kwh"], 3),
-        "method": "estimate (placeholder model; replace with the Sherlock energy model)",
+        "method": "estimate from requested hardware (approximate power figures)",
     }
