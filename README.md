@@ -7,7 +7,7 @@ One core library, several ways to reach people:
                     ┌── sh_energy command (Sherlock login nodes)
  tools.py (core) ───┼── job-end summary (Slurm epilog → job output)
    checks.py        ├── MCP server (Claude, ChatGPT, Claude Code, ...)
-   energy.py        └── (later) web tool the summary links to
+   energy.py        └── remote MCP server with Stanford sign-in (https://stanford-sustainable-compute.stanford.edu)
    slurm.py
 ```
 
@@ -172,16 +172,18 @@ it refuses any other `--host` unless sign-in is configured).
 
 ## Remote server with Stanford sign-in (Google Cloud Run)
 
+Live at **<https://stanford-sustainable-compute.stanford.edu>**.
+
 Users add the server's URL in their AI app, sign in with their Stanford Google account, and
 every tool answers only for their SUNet ID (taken from the verified token, never from the AI).
 How it works and why: `sherlock_energy/auth/__init__.py` and the top of `auth/provider.py`.
 
 How users connect:
-- **Claude Code on Sherlock (or any SSH session):** open `<server URL>/cli` in any browser, sign
+- **Claude Code on Sherlock (or any SSH session):** open <https://stanford-sustainable-compute.stanford.edu/cli> in any browser, sign
   in with Stanford, and paste the one command it shows into the terminal. Lasts 30 days.
-- **Claude Code on your own computer:** `claude mcp add --transport http sherlock-energy <server URL>/mcp`,
+- **Claude Code on your own computer:** `claude mcp add --transport http sherlock-energy https://stanford-sustainable-compute.stanford.edu/mcp`,
   then `/mcp` → Authenticate.
-- **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → `<server URL>/mcp`.
+- **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → `https://stanford-sustainable-compute.stanford.edu/mcp`.
 
 If someone on Sherlock uses `/mcp` → Authenticate anyway, the sign-in page asks where Claude Code
 is running. If they pick "another machine over SSH", the last page shows the URL to paste back
@@ -206,12 +208,10 @@ How the output file is found and which user runs it depends on Sherlock's setup;
    - **Sign-out delay**: access tokens are checked by signature only, so they work for up to 15 min after sign-out or a detected stolen token, and someone who leaves Stanford keeps access until their 30-day sign-in expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
    - **Data source**: built (nightly export → Cloud Storage → `SHERLOCK_ENERGY_DATA_DIR`, DEPLOY.md step 10). Confirm with SRCC that the export may leave Sherlock.
 2. **Energy model.** Replace `energy.POWER` (and the formula if needed) with the previous intern's method and Sherlock's real CPU/GPU power figures and PUE.
-3. **Ask SRCC:** Is `ConsumedEnergy` recorded (which plugin: RAPL or IPMI)? Is GPU utilization (`gres/gpuutil`) recorded? Can the epilog append to job output?
+3. **Job-end summary.** Ask SRCC whether the Slurm epilog can append it to job output (see "Job-end summary" above).
 4. **Partitions.** Check `fetch_partitions()` against real `sinfo` output; the sample limits are examples only.
 5. **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are guesses. Tune them with real job data.
 6. **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
-7. **Cluster comparison data.** Ask SRCC for an anonymized percentile file (format in `tools.py`, sample in `sample_data.CLUSTER_STATS`) and point `SHERLOCK_ENERGY_STATS` at it. Without it, the comparison says it's unavailable.
-8. **Logging and audit.** Built (`audit.py`): one JSON line per tool call (user, client, session, tool, job ID, outcome, finding codes, energy) and per sign-in event. Pasted scripts and tokens are never logged; scripts only by length and a short hash. `scripts/setup_audit.sh` keeps them a year, adds a dashboard and alerts; `audit_report.py` sweeps them (DEPLOY.md step 11).
 
 ## Adding a rule to the error catalog
 

@@ -138,6 +138,7 @@ def test_efficient_job_needs_nothing():
 def test_job_end_summary_only_when_wasteful():
     text = tools.job_end_summary("4417", USER)
     assert "Memory:" in text and "GPUs:" in text and "sh_energy 4417 --advice" in text
+    assert "https://stanford-sustainable-compute.stanford.edu/cli" in text
 
 
 def test_usage_summary_counts_only_own_jobs():

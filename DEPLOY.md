@@ -1,5 +1,7 @@
 # Deploying to a fresh Google Cloud project
 
+The production deployment is live at <https://stanford-sustainable-compute.stanford.edu>. These steps set up a new one from scratch.
+
 This puts the MCP server on **Cloud Run**. Users sign in with their Stanford Google
 account, and each tool answers only for that user's SUNet ID. It also sets up:
 
