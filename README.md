@@ -1,43 +1,160 @@
 # sherlock-energy
 
 Job efficiency and energy assistant for Stanford's Sherlock cluster.
-One core library, several ways to reach people:
+
+**Status: beta.** The remote server runs at <https://stanford-sustainable-compute.stanford.edu>
+with Stanford sign-in. Some approvals are still pending before wider rollout: see
+[Known limitations and pending approvals](#known-limitations-and-pending-approvals).
+
+- [What it does](#what-it-does)
+- [How users connect](#how-users-connect)
+- [Data, identity and logging](#data-identity-and-logging)
+- [Documentation](#documentation)
+- [Known limitations and pending approvals](#known-limitations-and-pending-approvals)
+- [Development](#development)
+- [License](#license)
+
+---
+
+## What it does
+
+Sherlock users ask an AI assistant (Claude, or any app that supports MCP) about their own Slurm
+work, and every answer includes the energy involved:
+
+| Tool | What it answers |
+|---|---|
+| `review_job_script` | Explains an sbatch script, flags common mistakes, estimates its energy before it runs |
+| `check_job` | Efficiency, energy and right-sized `#SBATCH` lines for one finished job |
+| `list_my_jobs` | Recent jobs with CPU, memory and GPU use and energy |
+| `summarize_my_usage` | Usage over a period, compared anonymously with other Sherlock users |
+| `describe_partitions` | Sherlock partitions and their limits |
+
+The tools are named after steps in normal Slurm work, not after energy, so the AI reaches for
+them during ordinary work and energy comes up without anyone asking.
+
+**All tools are read-only.** The server never submits, changes or cancels jobs. When a script is
+ready, the user runs `sbatch` themselves.
+
+One core library serves every channel, so they all give the same answer:
 
 ```
                     ┌── sh_energy command (Sherlock login nodes)
  tools.py (core) ───┼── job-end summary (Slurm epilog → job output)
-   checks.py        ├── MCP server (Claude, ChatGPT, Claude Code, ...)
-   energy.py        └── remote MCP server with Stanford sign-in (https://stanford-sustainable-compute.stanford.edu)
+   checks.py        ├── local MCP server (Claude Code, Claude Desktop, ...)
+   energy.py        └── remote MCP server with Stanford sign-in (Google Cloud Run)
    slurm.py
 ```
 
-Every channel calls the same functions in `tools.py`, so they all give the same answer.
+---
 
-## Files
+## How users connect
+
+Users add the server in their AI app and sign in with their Stanford Google account.
+
+| Where | How |
+|---|---|
+| **claude.ai / Claude Desktop** | Settings → Connectors → Add custom connector → `https://stanford-sustainable-compute.stanford.edu/mcp` |
+| **Claude Code on Sherlock** (or any SSH session) | Open <https://stanford-sustainable-compute.stanford.edu/cli> in any browser, sign in, and paste the one command it shows into the terminal. Lasts 30 days. |
+| **Claude Code on your own computer** | `claude mcp add --transport http sherlock-energy https://stanford-sustainable-compute.stanford.edu/mcp`, then `/mcp` → Authenticate |
+
+If someone on Sherlock uses `/mcp` → Authenticate anyway, the sign-in page asks where Claude Code
+is running. Choosing "another machine over SSH" shows the URL to paste back into Claude Code.
+
+---
+
+## Data, identity and logging
+
+A short summary for reviewers. Details are in [AUDIT.md](AUDIT.md) and [DEPLOY.md](DEPLOY.md).
+
+- **Identity.** Users sign in with Google, restricted to `@stanford.edu` accounts. The server
+  takes the SUNet ID from the verified token. No tool takes a username, so neither the AI nor
+  the user can ask for someone else's jobs. Design: `sherlock_energy/auth/__init__.py` and the
+  top of `auth/provider.py`.
+- **Job data.** A nightly job on Sherlock exports finished jobs (`sacct`) and copies them to a
+  private Cloud Storage bucket, split into one file per user. The server mounts the bucket
+  read-only and opens only the signed-in user's file. Exports contain job names but no job paths
+  or node lists. See DEPLOY.md step 10.
+- **Comparison with other users** uses percentiles only, with no usernames.
+- **Secrets** (token signing key, Google client secret) live in Secret Manager. Sign-in state
+  lives in Firestore and expires on its own.
+- **Audit trail.** Every tool call and sign-in event is logged as one structured entry, with a
+  dashboard and email alerts. Pasted scripts and tokens are never logged. See [AUDIT.md](AUDIT.md).
+- **Public endpoints** are rate-limited per IP (`ratelimit.py`). DEPLOY.md step 12 adds a load
+  balancer with Cloud Armor for a shared limit.
+
+---
+
+## Documentation
+
+| Document | For |
+|---|---|
+| [DEPLOY.md](DEPLOY.md) | Setting up the server in a Google Cloud project, step by step, plus day-to-day operations and troubleshooting |
+| [AUDIT.md](AUDIT.md) | What the server records, how users are kept out of each other's data, the dashboard and alerts, and the current approval status |
+| `sherlock_energy/auth/config.py` | Every server setting (`SHERLOCK_AUTH_*`) with its default |
+| `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project |
+
+---
+
+## Known limitations and pending approvals
+
+**Approvals**
+
+1. **Data leaving Sherlock.** Confirm with SRCC that the nightly cluster-wide `sacct` export may
+   be copied to Google Cloud. Status is tracked in [AUDIT.md](AUDIT.md#status-and-open-approvals).
+2. **Identity rule.** Confirm with University IT that every stanford.edu Google account's primary
+   address is `<SUNetID>@stanford.edu`. A functional or sponsored account whose address equalled
+   someone's SUNet ID would see that person's jobs. Longer term, Stanford's own OIDC login (which
+   returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup would remove this
+   assumption.
+3. **Audit log retention.** Confirm how long per-user activity logs may be kept (default 1 year).
+4. **Job-end summary.** Ask SRCC whether the Slurm epilog can append it to job output
+   (see [Job-end summary](#job-end-summary-slurm-epilog)).
+
+**Known limitations**
+
+- **Sign-out delay.** Access tokens are checked by signature only, so they keep working for up to
+  15 minutes after sign-out. Someone who leaves Stanford keeps access until their 30-day sign-in
+  expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
+- **Energy estimates.** Finished jobs use Slurm's measured `ConsumedEnergy`, pro-rated to the job's
+  share of its node. The model in `energy.py` covers what can't be measured (script estimates,
+  savings from right-sizing, jobs with no measurement). Its power figures are placeholders until
+  Sherlock's real CPU/GPU power figures and PUE are added.
+- **Partition limits** come from `sinfo` on Sherlock. `fetch_partitions()` still needs checking
+  against real `sinfo` output; off-cluster, example limits are used.
+- **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are first guesses, to be
+  tuned with real job data.
+- **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
+
+---
+
+## Development
+
+### Files
 
 | File | What it does |
 |---|---|
 | `sherlock_energy/slurm.py` | Reads job data (`sacct`) and partitions (`sinfo`). Read-only. |
 | `sherlock_energy/checks.py` | Parses sbatch scripts, explains them in plain language, and runs the **error-catalog rules**. |
-| `sherlock_energy/energy.py` | Estimate model. Finished jobs use Slurm's measured `ConsumedEnergy`, pro-rated to the job's share of its node (`nodes.py`); this model covers what can't be measured: script estimates before a job runs, savings from right-sizing, and jobs with no measurement. Its power figures are still placeholders (see Open items 2). |
-| `sherlock_energy/tools.py` | The tools (script review, job check, usage summary + comparison with other users) and `job_end_summary()`. |
-| `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2), named after workflow steps. Also lists the planned tools and what to consider for each. |
+| `sherlock_energy/energy.py` | Energy estimate model (see Known limitations). |
+| `sherlock_energy/nodes.py` | Node table (cores, GPUs, GPU model) and each job's share of its node, used to pro-rate measured energy. |
+| `sherlock_energy/tools.py` | The tools and `job_end_summary()`. |
+| `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2). |
 | `sherlock_energy/cli.py` | The `sh_energy` command. |
+| `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
+| `sherlock_energy/ratelimit.py` | Per-IP limits on the public sign-in endpoints. |
+| `sherlock_energy/audit.py` | One structured log line per tool call and sign-in event. |
+| `sherlock_energy/audit_report.py` | Audit sweep: active users, every call, sign-ins, security findings. |
 | `sherlock_energy/pipeline.py` | sacct → CSV export → comparison stats. Run on Sherlock via `examples/sacct_pipeline.sbatch`. |
 | `sherlock_energy/build_stats.py` | Builds the anonymized comparison file from a sacct CSV export. |
-| `sherlock_energy/nodes.py` | Node table (cores, GPUs, GPU model) and each job's share of its node, used to pro-rate measured energy. |
-| `sherlock_energy/server_data.py` | Splits an export into one CSV per user + `meta.json`: the folder the Cloud Run server reads. |
-| `sherlock_energy/sample_data.py` | Fake `sacct`/`sinfo` data so everything runs off-Sherlock. |
-| `sherlock_energy/ratelimit.py` | Per-IP limits on the public sign-in endpoints of the remote server. |
-| `sherlock_energy/audit.py` | One structured log line per tool call and sign-in event (no script text, no tokens). |
-| `sherlock_energy/audit_report.py` | Audit sweep: active users, every call, sign-ins, security findings. |
-| `AUDIT.md` | How the audit trail, dashboard, alerts and Cloud deployment fit together. |
-| `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project. |
-| `sherlock_energy/auth/` | Stanford sign-in for the remote server: an OAuth proxy in front of Google. See its `__init__.py`. |
-| `tests/` | 122 tests (42 for sign-in, in `test_auth.py`). Run with `python -m pytest -q`. |
-| `examples/` | A messy and a clean sbatch script, plus the nightly sacct pipeline job (`sacct_pipeline.sbatch`, `.scrontab`). |
+| `sherlock_energy/server_data.py` | Splits an export into one CSV per user + `meta.json`: the folder the server reads. |
+| `sherlock_energy/sample_data.py` | Sample `sacct`/`sinfo` data so everything runs off-Sherlock. |
+| `scripts/` | Google Cloud setup and checks: `check_deployment.sh`, `setup_audit.sh`, `setup_load_balancer.sh`. |
+| `monitoring/audit_dashboard.json` | Cloud Monitoring dashboard, installed by `setup_audit.sh`. |
+| `examples/` | A messy and a clean sbatch script, plus the nightly export job (`sacct_pipeline.sbatch`, `.scrontab`). |
+| `tests/` | 122 tests (42 for sign-in). |
+| `Dockerfile` | The container Cloud Run builds. |
 
-## Try it (anywhere, with sample data)
+### Try it with sample data
 
 ```bash
 pip install -e ".[mcp,test]"
@@ -54,11 +171,27 @@ python -m pytest -q
 Sample jobs: 4417 (idle GPUs, over-requested memory), 4418 (efficient),
 4419 (out of memory), 4420 (timeout, idle cores), 5001 (another user's; access denied).
 
-## On a sacct export (real data, on your laptop)
+### On Sherlock
+
+Leave `SHERLOCK_ENERGY_FAKE` unset. The CLI runs `sacct` as you, so you see only your jobs.
+
+### Local MCP server
+
+```bash
+claude mcp add sherlock-energy -- python -m sherlock_energy.mcp_server
+```
+
+Then ask things like "how much energy will this script use?", "how do I compare to other
+Sherlock users?" or "why did job 4417 fail?"
+
+Local HTTP, no sign-in: `python -m sherlock_energy.mcp_server --http --port 8000`. It listens on
+localhost only and refuses any other `--host` unless sign-in is configured.
+
+### On a sacct export (on your laptop)
 
 The tools can read a comma-separated `sacct` export instead of running `sacct`.
-**The CSV stays where it is.** Point at it by path; never copy it into this repo
-(`.gitignore` blocks `*.csv` and `*_stats.json` as a safety net).
+**The CSV holds other users' data. Leave it where it is** and point at it by path; never copy
+it into this repo (`.gitignore` blocks `*.csv` and `*_stats.json` as a safety net).
 
 ```bash
 export SHERLOCK_ENERGY_CSV=~/Downloads/sacct_energy.csv     # turns on CSV mode
@@ -74,10 +207,10 @@ export SHERLOCK_ENERGY_USER=<username>
 
 sh_energy recent --days 7        # "last 7 days" counts back from the newest job in the file
 sh_energy <job id>               # JobID (e.g. 42628253_6) or JobIDRaw both work
-sh_energy <job id> --advice
 ```
 
 With Claude Code, pass the same variables to the MCP server:
+
 ```bash
 claude mcp add sherlock-energy \
   -e SHERLOCK_ENERGY_CSV=$HOME/Downloads/sacct_energy.csv \
@@ -86,27 +219,22 @@ claude mcp add sherlock-energy \
   -- python -m sherlock_energy.mcp_server
 ```
 
-Each lookup scans the file (a few seconds for 1 GB); the MCP server caches
-results while it runs. Partition limits still come from the example table in
-`sample_data.py`, since there's no `sinfo` off-cluster.
+Each lookup scans the file (a few seconds for 1 GB); the MCP server caches results while it runs.
 
-What the current export (`sacct -X`, March to October 2026, 490 users) can and can't show:
-- **Energy: yes, but per node.** 99% of jobs have measured `ConsumedEnergy`. Sherlock measures it with
-  `acct_gather_energy/ipmi` (`Node=DCMI`): the whole node's input power, given in full to every job on
-  the node. 1-core jobs average ~180 W. To pro-rate it, save the node table and point at it:
-  ```bash
-  # on Sherlock (-a includes hidden owner partitions; %f holds GPU_SKU, the GPU model)
-  sinfo -a -N -h -o "%N %c %G %f" | sort -u > ~/sherlock_nodes.txt
-  export SHERLOCK_ENERGY_NODES=~/Downloads/sherlock_nodes.txt     # on your laptop, next to the CSV
-  ```
-  Each job then gets `share = w_gpu × GPU share + (1 − w_gpu) × core share` of the measured value
-  (formula and GPU watts in `nodes.py`). Jobs on nodes missing from the table keep the whole-node value.
-- **CPU and memory efficiency: no.** `TotalCPU` and `MaxRSS` live on job steps, which `-X` drops.
-  Exports from `pipeline.py` (below) include them.
-- **GPU model and utilization: no.** Only the GPU count is in `AllocTRES`.
-- **Job names and exit codes: no** (columns not exported).
+**Measured energy is per node.** Sherlock measures `ConsumedEnergy` with `acct_gather_energy/ipmi`
+(`Node=DCMI`): the whole node's input power, given in full to every job on the node. To pro-rate
+it, save the node table and point at it:
 
-## Making a fresh sacct export (on Sherlock)
+```bash
+# on Sherlock (-a includes hidden owner partitions; %f holds GPU_SKU, the GPU model)
+sinfo -a -N -h -o "%N %c %G %f" | sort -u > ~/sherlock_nodes.txt
+export SHERLOCK_ENERGY_NODES=~/Downloads/sherlock_nodes.txt     # on your laptop, next to the CSV
+```
+
+Each job then gets `share = w_gpu × GPU share + (1 − w_gpu) × core share` of the measured value
+(formula and GPU watts in `nodes.py`). Jobs on nodes missing from the table keep the whole-node value.
+
+### Making a sacct export (on Sherlock)
 
 `pipeline.py` makes the CSV that CSV mode and `build_stats` read, then builds the stats file:
 
@@ -117,104 +245,50 @@ sbatch examples/sacct_pipeline.sbatch --days 90     # extra options go to pipeli
 python -m sherlock_energy.pipeline --help
 ```
 
-1. **Extract.** It runs `sacct -a` with job steps (no `-X`), one UTC day at a time.
-   Each job is kept only in the day it ended, so long jobs appear once and running jobs are skipped.
-2. **Transform.** Step rows are folded into the job's main row: the largest `MaxRSS`, and the
-   largest `gres/gpuutil` (kept in `TRESUsageInAve`). The result is one row per job, `User` first, with UTC times.
-   Without this, CSV-mode lookups miss the step rows, because steps have a blank `User`.
-3. **Stats.** It runs `build_stats` on the result. Use `--no-stats` to skip this.
-
-In a one-day test (2026-11-02, 121k jobs), `MaxRSS`/`TotalCPU` were filled for 99% of jobs and
-`gres/gpuutil` for 6%, so CPU, memory and some GPU efficiency now work in CSV mode.
-The CSV holds every user's usernames and job names. It's written with mode 640 and `.gitignore` blocks it.
-
-The stats file covers the exported period unless you pass `--stats-days`, so a `--days 1` test is labeled 1 day, not 30.
-
+1. **Extract.** It runs `sacct -a` with job steps, one UTC day at a time. Each job is kept only
+   in the day it ended, so long jobs appear once and running jobs are skipped.
+2. **Transform.** Step rows are folded into the job's main row (largest `MaxRSS`, largest
+   `gres/gpuutil`). The result is one row per job, `User` first, with UTC times.
+3. **Stats.** It runs `build_stats` on the result. Use `--no-stats` to skip this. The stats file
+   covers the exported period unless you pass `--stats-days`.
 4. **Server data.** `--server-dir` (the sbatch passes `$DATA_DIR/server`) splits the export into
    `users/<user>.csv` (only the columns the server reads), plus `stats.json`, `partitions.json`
    (from `sinfo`) and `meta.json`. See `sherlock_energy/server_data.py`.
 
-To feed the server on GCP, set `GCS_DEST`: the job mirrors the server folder to `$GCS_DEST/current/`,
-which Cloud Run mounts (`SHERLOCK_ENERGY_DATA_DIR`). Setup, and running it nightly with
-`examples/sacct_pipeline.scrontab`: DEPLOY.md step 10. The full CSV is copied only with `GCS_UPLOAD_CSV=1`.
-The sbatch keeps the 7 newest dated CSVs in `$DATA_DIR` and deletes older ones.
+The CSV holds every user's usernames and job names. It's written with mode 640, its folder with
+mode 750, and the sbatch keeps only the 7 newest dated CSVs.
+
+To feed the remote server, set `GCS_DEST`: the job mirrors the server folder to
+`$GCS_DEST/current/`, which Cloud Run mounts. Setup and the nightly schedule
+(`examples/sacct_pipeline.scrontab`) are in DEPLOY.md step 10. The full CSV is uploaded only
+with `GCS_UPLOAD_CSV=1`.
 
 Try data-dir mode locally on an existing export:
+
 ```bash
 python -m sherlock_energy.server_data ~/Downloads/sacct_energy.csv --stats ~/Downloads/sacct_energy_stats.json \
   --out ~/Downloads/server_data --no-partitions
 SHERLOCK_ENERGY_DATA_DIR=~/Downloads/server_data SHERLOCK_ENERGY_USER=<username> sh_energy recent --days 7
 ```
 
-```bash
-sbatch --export=ALL,GCS_DEST=gs://BUCKET/sherlock_energy,GCS_PROJECT=PROJECT_ID examples/sacct_pipeline.sbatch
-```
-
-## On Sherlock (real data)
-
-Leave `SHERLOCK_ENERGY_FAKE` unset. The CLI runs `sacct` as you, so you see only your jobs.
-
-## Connect the MCP server to an AI app
-
-Local testing with Claude Code:
-```bash
-claude mcp add sherlock-energy -- python -m sherlock_energy.mcp_server
-```
-Then ask things like "how much energy will this script use?", "how much energy have my jobs used?",
-"how do I compare to other Sherlock users?" or "why did job 4417 fail?"
-
-MCP tools: `review_job_script`, `check_job`, `list_my_jobs`, `summarize_my_usage`, `describe_partitions`.
-They're named after steps in normal Slurm work, not after energy, and every result includes energy,
-so the AI reaches for them during ordinary work and energy comes up without anyone asking.
-
-Local HTTP, no sign-in: `python -m sherlock_energy.mcp_server --http --port 8000` (localhost only;
-it refuses any other `--host` unless sign-in is configured).
-
-## Remote server with Stanford sign-in (Google Cloud Run)
-
-Live at **<https://stanford-sustainable-compute.stanford.edu>**.
-
-Users add the server's URL in their AI app, sign in with their Stanford Google account, and
-every tool answers only for their SUNet ID (taken from the verified token, never from the AI).
-How it works and why: `sherlock_energy/auth/__init__.py` and the top of `auth/provider.py`.
-
-How users connect:
-- **Claude Code on Sherlock (or any SSH session):** open <https://stanford-sustainable-compute.stanford.edu/cli> in any browser, sign
-  in with Stanford, and paste the one command it shows into the terminal. Lasts 30 days.
-- **Claude Code on your own computer:** `claude mcp add --transport http sherlock-energy https://stanford-sustainable-compute.stanford.edu/mcp`,
-  then `/mcp` → Authenticate.
-- **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → `https://stanford-sustainable-compute.stanford.edu/mcp`.
-
-If someone on Sherlock uses `/mcp` → Authenticate anyway, the sign-in page asks where Claude Code
-is running. If they pick "another machine over SSH", the last page shows the URL to paste back
-into Claude Code (with a Copy button), so they never hit "site can't be reached".
-
-**Deploying:** step-by-step instructions for a fresh Google Cloud project are in [`DEPLOY.md`](DEPLOY.md)
-(the `Dockerfile` here is what Cloud Run builds). All settings: `sherlock_energy/auth/config.py`.
-
-## Job-end summary (Slurm epilog)
+### Job-end summary (Slurm epilog)
 
 SRCC would call something like this when each job ends, appending to the job's output:
+
 ```bash
 sh_energy summary "$SLURM_JOB_ID" >> "$JOB_OUTPUT_FILE"
 ```
-How the output file is found and which user runs it depends on Sherlock's setup; discuss with SRCC.
 
-## Open items before wider rollout
+How the output file is found and which user runs it depends on Sherlock's setup.
 
-1. **Identity for remote use.** Built (`auth/`). Open items:
-   - **Confirm with University IT** that every stanford.edu Google account's primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email; a functional or sponsored account whose address happened to equal someone's SUNet ID would see their jobs. Safer long-term: Stanford's own OIDC login (which returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup on the Google account ID.
-   - **Rate limits**: built for the public sign-in endpoints (`ratelimit.py`, per IP, per instance). Cloud Armor in front is still the stronger, shared limit; keep `--max-instances` set.
-   - **Sign-out delay**: access tokens are checked by signature only, so they work for up to 15 min after sign-out or a detected stolen token, and someone who leaves Stanford keeps access until their 30-day sign-in expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
-   - **Data source**: built (nightly export → Cloud Storage → `SHERLOCK_ENERGY_DATA_DIR`, DEPLOY.md step 10). Confirm with SRCC that the export may leave Sherlock.
-2. **Energy model.** Replace `energy.POWER` (and the formula if needed) with the previous intern's method and Sherlock's real CPU/GPU power figures and PUE.
-3. **Job-end summary.** Ask SRCC whether the Slurm epilog can append it to job output (see "Job-end summary" above).
-4. **Partitions.** Check `fetch_partitions()` against real `sinfo` output; the sample limits are examples only.
-5. **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are guesses. Tune them with real job data.
-6. **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
-
-## Adding a rule to the error catalog
+### Adding a rule to the error catalog
 
 Write a function in `checks.py` that takes `(req, partitions)` and returns a list of `Finding`s,
 append it to `RULES`, and add a test in `tests/test_tools.py`. Give each finding a stable `code`
 so you can count how often each mistake occurs.
+
+---
+
+## License
+
+BSD 3-Clause. See [LICENSE](LICENSE).

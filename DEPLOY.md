@@ -15,7 +15,8 @@ to it (Cloud Run scales to zero when idle).
 The first deploy runs on **sample data** (`SHERLOCK_ENERGY_FAKE=1`). That lets you test
 sign-in end to end before any real job data is involved. Step 10 then switches it to the
 real data the nightly pipeline on Sherlock uploads. Check "Before real users" with SRCC
-before step 10.
+before step 10. Step 11 adds the audit trail, dashboard and alerts. Step 12 (optional) puts
+a custom domain and Cloud Armor in front of the service.
 
 ---
 
@@ -25,6 +26,13 @@ before step 10.
   ```bash
   gcloud auth login            # with your @stanford.edu account
   ```
+  If the Homebrew cask fails on a Mac (a `pyexpat` / `libexpat` error), use Google's installer
+  and point it at a python.org Python with `export CLOUDSDK_PYTHON=<path to python3>`.
+  Or skip the install and use <https://shell.cloud.google.com> (Cloud Shell), which has
+  gcloud ready.
+- **Pasting commands into zsh** (the macOS default shell): zsh doesn't treat `#` as a comment
+  when you type or paste. Run `setopt interactive_comments` first (or add it to `~/.zshrc`),
+  or leave out the trailing `# comments` in the commands below.
 - **Get a project inside Stanford's Google Cloud organization if you can.** Ask University
   IT how Stanford projects and billing are set up. Being in the organization lets you mark the
   sign-in as **Internal**: Google itself then refuses non-Stanford accounts before the server

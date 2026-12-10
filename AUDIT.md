@@ -199,7 +199,9 @@ step 11 has ready-made queries:
 ```
 
 Users connect Claude to `<service URL>/mcp` and sign in with Stanford Google. The service
-URL is printed by `gcloud run deploy` and by `scripts/check_deployment.sh`.
+URL is printed by `gcloud run deploy` and by `scripts/check_deployment.sh`. With the optional
+load balancer (DEPLOY.md step 12), users connect to the custom domain instead, and Cloud Armor
+sits in front of Cloud Run.
 
 ### Deploying a code change
 
@@ -238,28 +240,8 @@ Options, at the top of the script:
 | `DATA_ACCESS_LOGS=1` | off | Log every read of the job-data bucket by anyone except the server. It edits the project's IAM audit settings. |
 | `LINK_BIGQUERY=1` | off | BigQuery view of the audit bucket, for Looker Studio |
 
-### Installing gcloud on a Mac
-
-On the Mac used here, Homebrew's `brew install --cask gcloud-cli` failed: its Python 3.15 was
-broken (a `pyexpat` / `libexpat` error). What worked was Google's installer, pointed at the
-python.org Python 3.12:
-
-```bash
-export CLOUDSDK_PYTHON=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3
-echo 'export CLOUDSDK_PYTHON=/Library/Frameworks/Python.framework/Versions/3.12/bin/python3' >> ~/.zshrc
-curl https://sdk.cloud.google.com | bash
-exec -l $SHELL
-gcloud auth login                     # your @stanford.edu account
-gcloud config set project <project ID>
-```
-
-Two tips:
-
-- **Pasting into zsh:** don't paste lines with `# comments`. zsh doesn't treat `#` as a
-  comment, so an apostrophe in a comment leaves the shell waiting at `quote>`. Press Ctrl+C
-  to get out.
-- **No local install at all:** <https://shell.cloud.google.com> (Cloud Shell) has gcloud ready.
-  Clone the repo there, or upload a zip.
+Installing gcloud, and shell tips for pasting these commands: DEPLOY.md step 0 and
+Troubleshooting.
 
 ---
 
@@ -270,7 +252,7 @@ As of 2026-11-28:
 | Item | State |
 |---|---|
 | Server on Cloud Run, Stanford sign-in, real data mounted | Live: DEPLOY.md steps 1–10 pass |
-| Audit logging code (this page) | Written and tested (116 tests). Live after the next deploy. |
+| Audit logging code (this page) | Written and tested (`tests/test_audit.py`). Live after the next deploy. |
 | Audit bucket, metrics, dashboard, alerts | Run `setup_audit.sh` with `RETENTION_DAYS=30` |
 | Nightly export from Sherlock | Stopped: last export was 2026-11-10. **Leave it until SRCC approves.** |
 | SRCC approval of the cluster-wide `sacct` export to Google Cloud | **Pending**: see DEPLOY.md "Before real users" |
@@ -298,6 +280,6 @@ gcloud run services update sherlock-energy --region us-west1 --update-env-vars S
 | `sherlock_energy/slurm.py` | Row filter and `data_isolation` event |
 | `scripts/setup_audit.sh` | Audit bucket, sink, metrics, dashboard, alerts |
 | `monitoring/audit_dashboard.json` | Dashboard definition. `${PROJECT_ID}` and `${SERVICE}` are filled in by the script. |
-| `scripts/check_deployment.sh` | Read-only check of every DEPLOY.md step, including step 11 |
+| `scripts/check_deployment.sh` | Read-only check of every DEPLOY.md step, including the audit trail (step 11) |
 | `tests/test_audit.py` | Tests for the events, outcomes, isolation check and sweep |
-| `DEPLOY.md` | Step-by-step setup. Step 11 is the audit trail. |
+| `DEPLOY.md` | Step-by-step setup. Step 11 is the audit trail; step 12 the optional load balancer and Cloud Armor. |
