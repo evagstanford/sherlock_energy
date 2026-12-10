@@ -64,19 +64,24 @@ def job_energy_kwh(job: slurm.Job) -> dict:
     """Measured energy if Sherlock records it, otherwise an estimate.
 
     Sherlock's measurement is the whole node's power (IPMI/DCMI), so it's
-    pro-rated to the job's share of its node(s); see nodes.py."""
+    pro-rated to the job's share of its node(s); see nodes.py. It's the node's
+    own draw, so it's multiplied by the data center PUE, like the estimates,
+    to give facility energy. node_measured_kwh stays the raw Slurm figure."""
     if job.measured_energy_j:
         node_kwh = job.measured_energy_j / 3.6e6
+        pue = energy.POWER["pue"]
         s = nodes.job_share(job.node_list, job.ncpus, job.ngpus)
         if s is None:
-            kwh = round(node_kwh, 3)
+            kwh = round(node_kwh * pue, 3)
             return {"total_kwh": kwh, "co2_kg": round(kwh * energy.POWER["carbon_kg_per_kwh"], 3),
-                    "method": "measured by Slurm (ConsumedEnergy), whole node: not pro-rated "
-                              "(node not in node table), so too high if the node was shared"}
-        kwh = round(node_kwh * s["share"], 3)
+                    "node_measured_kwh": round(node_kwh, 3), "pue": pue,
+                    "method": "measured by Slurm (ConsumedEnergy) × data center PUE, whole node: not "
+                              "pro-rated (node not in node table), so too high if the node was shared"}
+        kwh = round(node_kwh * s["share"] * pue, 3)
         return {"total_kwh": kwh, "co2_kg": round(kwh * energy.POWER["carbon_kg_per_kwh"], 3),
-                "node_measured_kwh": round(node_kwh, 3), "share_of_node": s["share"],
-                "method": "measured by Slurm (ConsumedEnergy), pro-rated to the job's share of its node(s)"}
+                "node_measured_kwh": round(node_kwh, 3), "share_of_node": s["share"], "pue": pue,
+                "method": "measured by Slurm (ConsumedEnergy), pro-rated to the job's share of its "
+                          "node(s), × data center PUE"}
     return energy.estimate_kwh(
         hours=(job.elapsed_min or 0) / 60,
         ncpus=job.ncpus,

@@ -1,7 +1,9 @@
 """Energy estimates, for what Slurm hasn't measured.
 
 Finished jobs use measured energy: Slurm's ConsumedEnergy, pro-rated to the
-job's share of its node (tools.job_energy_kwh(), nodes.py). This model covers
+job's share of its node (tools.job_energy_kwh(), nodes.py) and multiplied by
+the same PUE as below, so measured and estimated figures are both facility
+energy. This model covers
 the rest: a script's energy before it runs, the saving from right-sizing a
 job, and the few finished jobs with no measurement.
 
@@ -10,8 +12,8 @@ allocated-but-idle hardware still draws power and can't run anyone else's
 work. Busy hardware draws full power; idle allocated hardware draws an
 "idle fraction" of it.
 
-The figures in POWER are approximate until Sherlock's real CPU/GPU power
-figures and PUE are in (README "Open items" 2). Everything else in the
+The PUE is Sherlock's data center figure (1.287, obtained 2025-10-21). The other figures in POWER are
+approximate until Sherlock's real CPU/GPU power figures are in. Everything else in the
 package calls only estimate_kwh(), so updating POWER here updates every
 channel at once.
 """
@@ -32,8 +34,9 @@ POWER = {
     # Share of full power drawn while allocated but idle. Placeholders.
     "cpu_idle_fraction": 0.3,
     "gpu_idle_fraction": 0.2,
-    # Data-center overhead (cooling etc.). 1.0 = ignore. Ask SRCC for Sherlock's PUE.
-    "pue": 1.0,
+    # Data-center overhead (cooling etc.): Sherlock's data center PUE, obtained
+    # 2025-10-21. 1.0 = ignore.
+    "pue": 1.287,
     # kg CO2 per kWh. Placeholder for the California grid; could vary by hour.
     "carbon_kg_per_kwh": 0.2,
 }
@@ -71,5 +74,6 @@ def estimate_kwh(
         "gpu_kwh": kwh(gpu_total_w),
         "memory_kwh": kwh(mem_w),
         "co2_kg": round(total * p["carbon_kg_per_kwh"], 3),
-        "method": "estimate from requested hardware (approximate power figures)",
+        "pue": p["pue"],
+        "method": "estimate from requested hardware (approximate power figures) × data center PUE",
     }

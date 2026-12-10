@@ -7,7 +7,7 @@ real or synthetic sbatch case you collect.
 
 import pytest
 
-from sherlock_energy import checks, sample_data, slurm, tools
+from sherlock_energy import checks, energy, sample_data, slurm, tools
 from sherlock_energy.slurm import parse_duration_min, parse_mem_mb
 
 USER = "jdoe"
@@ -254,7 +254,7 @@ def test_csv_jobs_parse(export_csv):
     assert set(jobs) == {"100_1", "102", "103"}
     assert jobs["102"].state == "CANCELLED" and jobs["102"].partition == "serc,owners"
     assert jobs["100_1"].submit == "2026-09-25T10:00:00" and jobs["100_1"].ngpus == 1
-    assert tools.get_job("100_1", "jdoe")["energy"]["total_kwh"] == 2.0     # 7.2 MJ, measured
+    assert tools.get_job("100_1", "jdoe")["energy"]["total_kwh"] == pytest.approx(2.0 * energy.POWER["pue"], abs=0.001)  # 7.2 MJ measured × PUE
 
 
 def test_csv_lookup_by_raw_id_and_owner_check(export_csv):
@@ -406,12 +406,13 @@ def test_measured_energy_is_pro_rated():
     d = tools.get_job("4417", "jdoe")["energy"]                       # 8 of 32 cores, all 4 GPUs
     assert d["method"].startswith("measured") and "pro-rated" in d["method"]
     assert 0 < d["share_of_node"] < 1
-    assert d["total_kwh"] == pytest.approx(d["node_measured_kwh"] * d["share_of_node"], abs=0.01)
+    assert d["total_kwh"] == pytest.approx(d["node_measured_kwh"] * d["share_of_node"] * d["pue"], abs=0.01)
 
 
 def test_unknown_node_keeps_measured_value_and_says_so(export_csv):
     d = tools.get_job("100_1", "jdoe")["energy"]                      # CSV mode, no node table
-    assert d["total_kwh"] == 2.0 and "not pro-rated" in d["method"]
+    assert d["node_measured_kwh"] == 2.0 and "not pro-rated" in d["method"]
+    assert d["total_kwh"] == pytest.approx(2.0 * d["pue"], abs=0.001)
 
 
 def sample_data_nodes():
