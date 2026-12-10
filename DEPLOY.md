@@ -419,6 +419,92 @@ gcloud logging read 'resource.labels.service_name="'$SERVICE'" AND jsonPayload.e
 
 ---
 
+## 12. Custom domain behind a load balancer (optional)
+
+This puts an external HTTPS load balancer in front of Cloud Run, so the server answers on
+your own name (e.g. `sherlock-energy.stanford.edu`) and gets Cloud Armor rate limits that
+are shared across all instances (see "Before real users", item 3).
+
+Cost: roughly $18/month for the forwarding rules, plus about $7/month for Cloud Armor
+(skip it with `ARMOR=0`). Traffic at this scale adds pennies.
+
+**a. Build it** (from the `sherlock_energy/` folder, with step 1's settings):
+
+```bash
+export DOMAIN=sherlock-energy.stanford.edu     # your name
+PROJECT_ID=$PROJECT_ID REGION=$REGION SERVICE=$SERVICE DOMAIN=$DOMAIN \
+  bash scripts/setup_load_balancer.sh
+```
+
+It creates a static IP, a serverless network endpoint group (NEG) pointing at the Cloud Run
+service, a backend service with Cloud Armor, a Google-managed certificate, a TLS 1.2+ policy,
+port 443, and a port-80 redirect to https. Re-running it skips what exists. It changes
+nothing on the Cloud Run service itself.
+
+**b. DNS.** The script prints the load balancer's IP. Create an **A record**:
+`sherlock-energy.stanford.edu. A <IP>`. A load balancer has an IP, not a hostname, so a
+CNAME works only if it points to a name that already resolves to that IP. The certificate
+stays `PROVISIONING` until the name resolves, then takes 15 to 60 minutes:
+
+```bash
+dig +short "$DOMAIN"                           # should print the IP
+gcloud compute ssl-certificates describe sherlock-energy-lb-cert --global \
+  --format='value(managed.status,managed.domainStatus)'   # wait for ACTIVE
+curl -s "https://$DOMAIN/health"               # ok
+```
+
+**c. Google sign-in client.** In step 6's client, **add** the redirect URI
+`https://$DOMAIN/oauth/google/callback`. Keep the `run.app` one until users have moved.
+For an **External** app, `stanford.edu` (or your domain) must also be listed under
+**Branding → Authorized domains**.
+
+**d. Switch the server to the new name:**
+
+```bash
+export BASE_URL="https://$DOMAIN"
+gcloud run services update "$SERVICE" --region "$REGION" \
+  --update-env-vars "SHERLOCK_AUTH_BASE_URL=$BASE_URL,SHERLOCK_RATE_LIMIT_XFF_HOPS=2"
+```
+
+- `XFF_HOPS=2`: the load balancer adds its own address to `X-Forwarded-For`, so the
+  server's own rate limiter has to look one entry further left.
+- Re-run step 8's checks with the new `$BASE_URL`. The discovery URL must now name
+  `https://$DOMAIN`.
+- **Everyone reconnects.** Tokens are issued for the old address, so existing connectors
+  stop working. Remove the connector in Claude and add `https://$DOMAIN/mcp`; Sherlock users
+  get a new command from `https://$DOMAIN/cli`.
+- From now on, if you re-run the full step 7 command, set `BASE_URL` to the new name first.
+
+**e. Close the back door** (once nobody uses the `run.app` address). Until then, anyone can
+reach Cloud Run directly and skip Cloud Armor:
+
+```bash
+gcloud run services update "$SERVICE" --region "$REGION" --ingress internal-and-cloud-load-balancing
+curl -s -o /dev/null -w '%{http_code}\n' "$(gcloud run services describe "$SERVICE" --region "$REGION" --format='value(status.url)')/health"   # 404
+curl -s "https://$DOMAIN/health"                                                                   # ok
+```
+
+Keep `--allow-unauthenticated` (or `--no-invoker-iam-check`): requests from the load balancer
+still go through Cloud Run's invoker check.
+
+| Symptom | Fix |
+|---|---|
+| Certificate stuck in `PROVISIONING` / `FAILED_NOT_VISIBLE` | DNS doesn't resolve to the LB IP yet, or a CNAME points elsewhere. Check `dig +short $DOMAIN`. An `AAAA` record pointing elsewhere also blocks it. |
+| `https://$DOMAIN` gives an SSL error right after setup | Normal until the certificate is `ACTIVE`. |
+| 502 from the load balancer | The NEG names the wrong service or region. `gcloud compute network-endpoint-groups describe sherlock-energy-lb-neg --region $REGION`. |
+| 429 from Google's front end, not the server | Cloud Armor rate limit. Raise the threshold: `gcloud compute security-policies rules update 1000 --security-policy=sherlock-energy-lb-armor --rate-limit-threshold-count=120`. |
+| `redirect_uri_mismatch` after switching | Step c not done, or done with a trailing slash. |
+| Sign-in loops back to the `run.app` address | `SHERLOCK_AUTH_BASE_URL` wasn't updated (step d). |
+
+**Remove it all** (back to the `run.app` address): set `SHERLOCK_AUTH_BASE_URL` back and
+`--ingress all`, then delete in this order: forwarding rules `sherlock-energy-lb-https`,
+`-http`; proxies `-https-proxy`, `-http-proxy`; URL maps `-urlmap`, `-redirect`;
+`-cert`, `-tls`; backend `-backend`; `-armor`; `-neg`; address `-ip`.
+
+`scripts/check_deployment.sh` reports step 12 when `DOMAIN` is set.
+
+---
+
 ## Day-to-day operations
 
 **Deploy a code change** (from the `sherlock_energy/` folder, on the code you want live):
@@ -522,11 +608,8 @@ gcloud run services update "$SERVICE" --region "$REGION" --update-labels "rotate
      that bounds the total. Behind a load balancer set `SHERLOCK_RATE_LIMIT_XFF_HOPS=2`.
    - `--max-instances` caps cost.
    - For real protection, put Cloud Armor in front. That needs an external HTTPS load
-     balancer with a serverless network endpoint group (NEG) for the service.
+     balancer with a serverless network endpoint group (NEG) for the service: step 12.
 4. **Data classification.** Check the data's risk level against Stanford's rules for Google
    Cloud. Some job metadata may be more sensitive than it looks, such as job names and paths.
 5. **Custom domain** (optional), e.g. `sherlock-energy.stanford.edu` through University IT.
-   If you add one:
-   - set `SHERLOCK_AUTH_BASE_URL` to it
-   - add `<domain>/oauth/google/callback` to the Google client
-   - users reconnect with the new URL
+   Step 12 sets it up with a load balancer, which also brings Cloud Armor (item 3).

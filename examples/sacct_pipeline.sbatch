@@ -67,9 +67,15 @@ if [[ -n "${GCS_DEST:-}" ]]; then
     # meta.json goes last so the server's dates never run ahead of the user files.
     gcloud storage rsync --recursive --delete-unmatched-destination-objects \
         "$SERVER_DIR/users" "$DEST/current/users"
-    for f in stats.json partitions.json meta.json; do
+    for f in stats.json partitions.json nodes.txt; do   # optional: absent with --no-stats / no sinfo
         if [[ -f "$SERVER_DIR/$f" ]]; then gcloud storage cp "$SERVER_DIR/$f" "$DEST/current/$f"; fi
     done
+    # Required: without it the server keeps showing the previous upload's dates.
+    if [[ ! -f "$SERVER_DIR/meta.json" ]]; then
+        echo "ERROR: $SERVER_DIR/meta.json missing; server data not refreshed" >&2
+        exit 3
+    fi
+    gcloud storage cp "$SERVER_DIR/meta.json" "$DEST/current/meta.json"
     if [[ -f "$STATS" ]]; then   # absent with --no-stats
         gcloud storage cp "$STATS" "$DEST/"
         gcloud storage cp "$STATS" "$DEST/sacct_latest_stats.json"

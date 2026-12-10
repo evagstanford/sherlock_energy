@@ -4,6 +4,7 @@
 #
 #   PROJECT_ID=my-project bash scripts/check_deployment.sh
 #   PROJECT_ID=my-project REGION=us-west1 SERVICE=sherlock-energy BUCKET=my-bucket bash scripts/check_deployment.sh
+#   PROJECT_ID=my-project DOMAIN=sherlock-energy.stanford.edu bash scripts/check_deployment.sh   # + step 12
 #
 # Each line is PASS, FAIL or WARN with the DEPLOY.md step it belongs to.
 # Paste the output into the approval request if the reviewers want evidence.
@@ -169,6 +170,36 @@ if $G logging buckets describe sherlock-audit --location=global >/dev/null 2>&1;
     && pass "step 11" "security alerts set up" || warn "step 11" "no security alerts (setup_audit.sh with ALERT_EMAIL)"
 else
   warn "step 11" "no audit trail yet: tool calls and sign-ins are kept 30 days only (run scripts/setup_audit.sh)"
+fi
+
+# Step 12: custom domain via load balancer (only if DOMAIN is given)
+if [[ -n "${DOMAIN:-}" ]]; then
+  LB=${LB:-sherlock-energy-lb}
+  ip=$($G compute addresses describe "$LB-ip" --global --format='value(address)' 2>/dev/null)
+  if [[ -z "$ip" ]]; then
+    fail "step 12" "no static IP $LB-ip (run scripts/setup_load_balancer.sh)"
+  else
+    pass "step 12" "load balancer IP $ip"
+    resolved=$(dig +short "$DOMAIN" A 2>/dev/null | tail -1)
+    [[ "$resolved" == "$ip" ]] && pass "step 12" "$DOMAIN resolves to the LB" \
+      || fail "step 12" "$DOMAIN resolves to '${resolved:-nothing}', expected $ip (A record)"
+    cs=$($G compute ssl-certificates describe "$LB-cert" --global --format='value(managed.status)' 2>/dev/null)
+    [[ "$cs" == ACTIVE ]] && pass "step 12" "certificate ACTIVE" || warn "step 12" "certificate ${cs:-missing}"
+    $G compute backend-services describe "$LB-backend" --global --format='value(securityPolicy)' 2>/dev/null \
+      | grep -q . && pass "step 12" "Cloud Armor attached" || warn "step 12" "no Cloud Armor policy on $LB-backend"
+    h=$(curl -s -m 20 "https://$DOMAIN/health")
+    [[ "$h" == ok ]] && pass "step 12" "https://$DOMAIN/health ok" || fail "step 12" "https://$DOMAIN/health -> '${h:0:40}'"
+    if [[ -n "${svc:-}" ]]; then
+      grep -q "https://$DOMAIN\"" <<<"$svc" && pass "step 12" "SHERLOCK_AUTH_BASE_URL is https://$DOMAIN" \
+        || warn "step 12" "SHERLOCK_AUTH_BASE_URL not switched to https://$DOMAIN yet"
+      grep -q '"SHERLOCK_RATE_LIMIT_XFF_HOPS"' <<<"$svc" && pass "step 12" "XFF_HOPS set" \
+        || warn "step 12" "SHERLOCK_RATE_LIMIT_XFF_HOPS not set (should be 2 behind the LB)"
+      ing=$($G run services describe "$SERVICE" --region "$REGION" \
+            --format='value(metadata.annotations."run.googleapis.com/ingress")')
+      [[ "$ing" == internal-and-cloud-load-balancing ]] && pass "step 12" "run.app address closed (LB only)" \
+        || warn "step 12" "ingress is '${ing:-all}': run.app still bypasses Cloud Armor"
+    fi
+  fi
 fi
 
 echo
