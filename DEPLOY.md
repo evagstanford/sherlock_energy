@@ -14,8 +14,8 @@ to it (Cloud Run scales to zero when idle).
 
 The first deploy runs on **sample data** (`SHERLOCK_ENERGY_FAKE=1`). That lets you test
 sign-in end to end before any real job data is involved. Step 10 then switches it to the
-real data the nightly pipeline on Sherlock uploads. Check "Before real users" with SRCC
-before step 10. Step 11 adds the audit trail, dashboard and alerts. Step 12 (optional) puts
+real data the nightly pipeline on Sherlock uploads. Read "Before real users" before
+step 10. Step 11 adds the audit trail, dashboard and alerts. Step 12 (optional) puts
 a custom domain and Cloud Armor in front of the service.
 
 ---
@@ -350,7 +350,8 @@ It's safe to re-run. Options are at the top of the script:
   changes the project's IAM audit settings.
 - `LINK_BIGQUERY=1`: a BigQuery view for Looker Studio
 
-Check with SRCC/University IT that a year of per-user activity logs fits Stanford's rules.
+SDSS Center for Computation manages audit logging and its retention for the production
+deployment. Set `RETENTION_DAYS` to match its policy.
 
 **What it sets up**
 
@@ -605,12 +606,13 @@ gcloud run services update "$SERVICE" --region "$REGION" --update-labels "rotate
 ## Before real users
 
 1. **Job data.** Step 10 copies every user's finished jobs (no job paths or node lists,
-   but job names) to a Cloud Storage bucket each night. Confirm with SRCC that a
-   cluster-wide `sacct -a` export leaving Sherlock this way is OK, and who owns the
-   bucket and the upload key. Each query only reads the signed-in user's file.
-2. **Identity rule.** Confirm with University IT that every stanford.edu Google account's
-   primary address is `<SUNetID>@stanford.edu`. The SUNet ID is taken from the email
-   address.
+   but job names) to a Cloud Storage bucket each night. Decide who owns the export job,
+   the bucket and the upload key. In production, the export job and upload key are owned by
+   Brian Chivers and the Google Cloud project by SDSS Center for Computation. Each query only
+   reads the signed-in user's file.
+2. **Identity rule.** The SUNet ID is taken from the email address. For most users the
+   primary address is `<SUNetID>@stanford.edu`. Some have an alias instead; an alias can
+   never be another person's SUNet ID, so those users see no jobs rather than someone else's.
 3. **Rate limits.** `/register`, `/authorize` and `/token` are public.
    - The server limits each IP per instance (`ratelimit.py`); with `--max-instances 10`
      that bounds the total. Behind a load balancer set `SHERLOCK_RATE_LIMIT_XFF_HOPS=2`.

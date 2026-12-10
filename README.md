@@ -3,7 +3,8 @@
 Job efficiency and energy assistant for Stanford's Sherlock cluster.
 
 **Status: beta.** The remote server runs at <https://stanford-sustainable-compute.stanford.edu>
-with Stanford sign-in.
+with Stanford sign-in. We are working with UIT to make it an approved connector. Reviewers:
+see [SECURITY_QA.md](SECURITY_QA.md).
 
 - [What it does](#what-it-does)
 - [How users connect](#how-users-connect)
@@ -78,7 +79,9 @@ A short summary for reviewers. Details are in [AUDIT.md](AUDIT.md) and [DEPLOY.m
 - **Audit trail.** Every tool call and sign-in event is logged as one structured entry, with a
   dashboard and email alerts. Pasted scripts and tokens are never logged. See [AUDIT.md](AUDIT.md).
 - **Public endpoints** are rate-limited per IP (`ratelimit.py`). DEPLOY.md step 12 adds a load
-  balancer with Cloud Armor for a shared limit.
+  balancer with Cloud Armor for a shared limit. In production the `run.app` address is closed.
+- **Ownership.** SDSS Center for Computation manages the Google Cloud project, audit logging and
+  Wiz security monitoring. See [SECURITY_QA.md](SECURITY_QA.md).
 
 ---
 
@@ -87,6 +90,7 @@ A short summary for reviewers. Details are in [AUDIT.md](AUDIT.md) and [DEPLOY.m
 | Document | For |
 |---|---|
 | [DEPLOY.md](DEPLOY.md) | Setting up the server in a Google Cloud project, step by step, plus day-to-day operations and troubleshooting |
+| [SECURITY_QA.md](SECURITY_QA.md) | Reviewer questions and answers: status, ownership, AI and data flow, identity and access |
 | [AUDIT.md](AUDIT.md) | What the server records, how users are kept out of each other's data, the dashboard and alerts, and the current approval status |
 | `sherlock_energy/auth/config.py` | Every server setting (`SHERLOCK_AUTH_*`) with its default |
 | `scripts/check_deployment.sh` | Read-only check of which DEPLOY.md steps are done in a project |

@@ -247,19 +247,20 @@ Troubleshooting.
 
 ## Status and open approvals
 
-As of 2026-11-28:
+As of 2026-12-10. The server is in **beta**. We are working with UIT to make it an approved
+connector. Reviewer questions and answers: [SECURITY_QA.md](SECURITY_QA.md).
 
 | Item | State |
 |---|---|
 | Server on Cloud Run, Stanford sign-in, real data mounted | Live: DEPLOY.md steps 1–10 pass |
-| Audit logging code (this page) | Written and tested (`tests/test_audit.py`). Live after the next deploy. |
-| Audit bucket, metrics, dashboard, alerts | Run `setup_audit.sh` with `RETENTION_DAYS=30` |
-| Nightly export from Sherlock | Stopped: last export was 2026-11-10. **Leave it until SRCC approves.** |
-| SRCC approval of the cluster-wide `sacct` export to Google Cloud | **Pending**: see DEPLOY.md "Before real users" |
-| Keeping audit logs a year (`RETENTION_DAYS=365`) | **Pending**: confirm with SRCC / University IT |
-| `DATA_ACCESS_LOGS=1` | Off until the above are settled |
+| `run.app` address | Closed: all traffic goes through stanford-sustainable-compute.stanford.edu |
+| Audit logging code (this page) | Written and tested (`tests/test_audit.py`) |
+| Audit bucket, metrics, dashboard, alerts, retention | Managed by SDSS Center for Computation, with Wiz security monitoring |
+| Nightly export from Sherlock and the upload key | Owned by Brian Chivers, SDSS Center for Computation |
+| Approved-connector status | **In progress** with UIT |
+| `DATA_ACCESS_LOGS=1` | Off |
 
-Until SRCC approves, the server can go back to sample data without losing any setup:
+To take real data offline at any time, the server can go back to sample data without losing any setup:
 
 ```bash
 gcloud run services update sherlock-energy --region us-west1 --update-env-vars SHERLOCK_ENERGY_FAKE=1
