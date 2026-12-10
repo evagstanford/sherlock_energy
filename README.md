@@ -3,14 +3,12 @@
 Job efficiency and energy assistant for Stanford's Sherlock cluster.
 
 **Status: beta.** The remote server runs at <https://stanford-sustainable-compute.stanford.edu>
-with Stanford sign-in. Some approvals are still pending before wider rollout: see
-[Known limitations and pending approvals](#known-limitations-and-pending-approvals).
+with Stanford sign-in.
 
 - [What it does](#what-it-does)
 - [How users connect](#how-users-connect)
 - [Data, identity and logging](#data-identity-and-logging)
 - [Documentation](#documentation)
-- [Known limitations and pending approvals](#known-limitations-and-pending-approvals)
 - [Development](#development)
 - [License](#license)
 
@@ -95,38 +93,6 @@ A short summary for reviewers. Details are in [AUDIT.md](AUDIT.md) and [DEPLOY.m
 
 ---
 
-## Known limitations and pending approvals
-
-**Approvals**
-
-1. **Data leaving Sherlock.** Confirm with SRCC that the nightly cluster-wide `sacct` export may
-   be copied to Google Cloud. Status is tracked in [AUDIT.md](AUDIT.md#status-and-open-approvals).
-2. **Identity rule.** Confirm with University IT that every stanford.edu Google account's primary
-   address is `<SUNetID>@stanford.edu`. A functional or sponsored account whose address equalled
-   someone's SUNet ID would see that person's jobs. Longer term, Stanford's own OIDC login (which
-   returns the SUNet ID directly; swap `auth/upstream.py`) or a directory lookup would remove this
-   assumption.
-3. **Audit log retention.** Confirm how long per-user activity logs may be kept (default 1 year).
-4. **Job-end summary.** Ask SRCC whether the Slurm epilog can append it to job output
-   (see [Job-end summary](#job-end-summary-slurm-epilog)).
-
-**Known limitations**
-
-- **Sign-out delay.** Access tokens are checked by signature only, so they keep working for up to
-  15 minutes after sign-out. Someone who leaves Stanford keeps access until their 30-day sign-in
-  expires. Shorten `SHERLOCK_AUTH_SESSION_TTL`, or add a revoked-session check, if that's too long.
-- **Energy estimates.** Finished jobs use Slurm's measured `ConsumedEnergy`, pro-rated to the job's
-  share of its node. The model in `energy.py` covers what can't be measured (script estimates,
-  savings from right-sizing, jobs with no measurement). Its power figures are placeholders until
-  Sherlock's real CPU/GPU power figures and PUE are added.
-- **Partition limits** come from `sinfo` on Sherlock. `fetch_partitions()` still needs checking
-  against real `sinfo` output; off-cluster, example limits are used.
-- **Thresholds.** `LOW_EFFICIENCY = 0.5` and the 25% / 50% safety margins are first guesses, to be
-  tuned with real job data.
-- **Multi-node jobs.** `MaxRSS` is per task, so memory use is underestimated for multi-node jobs.
-
----
-
 ## Development
 
 ### Files
@@ -135,7 +101,7 @@ A short summary for reviewers. Details are in [AUDIT.md](AUDIT.md) and [DEPLOY.m
 |---|---|
 | `sherlock_energy/slurm.py` | Reads job data (`sacct`) and partitions (`sinfo`). Read-only. |
 | `sherlock_energy/checks.py` | Parses sbatch scripts, explains them in plain language, and runs the **error-catalog rules**. |
-| `sherlock_energy/energy.py` | Energy estimate model (see Known limitations). |
+| `sherlock_energy/energy.py` | Energy estimate model for what Slurm can't measure: script estimates, savings from right-sizing, jobs with no measurement. |
 | `sherlock_energy/nodes.py` | Node table (cores, GPUs, GPU model) and each job's share of its node, used to pro-rate measured energy. |
 | `sherlock_energy/tools.py` | The tools and `job_end_summary()`. |
 | `sherlock_energy/mcp_server.py` | Wraps the tools for MCP (Python SDK v2). |
